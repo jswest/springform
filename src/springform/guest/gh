@@ -24,16 +24,53 @@ if (!url || !secret) {
 const args = process.argv.slice(2);
 const flags = args.slice(0, args.includes("--") ? args.indexOf("--") : args.length);
 
-if (args[0] === "pr" && args[1] === "create" && !flags.some((a) => /^--head(=|$)|^-[A-Za-z]*H/.test(a))) {
+// The host's gh runs outside any checkout, so "the PR for the current branch"
+// only works if the branch is named. Detached HEAD: leave it to the relay's gh.
+function currentBranch() {
   try {
-    const branch = execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
+    return execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    if (branch) args.push("--head", branch);
   } catch {
-    // Not on a branch: let the relay's gh report the missing --head.
+    return "";
   }
+}
+
+// Does argv after `pr <sub>` name a PR? Every flag of these subcommands takes a
+// value except the ones below; anything else is the relay's policy to refuse.
+const BOOLEAN_LONG = new Set(["help", "comments", "remove-milestone", "name-only", "patch", "required", "undo"]);
+const BOOLEAN_SHORT = new Set(["h", "c"]);
+function hasPositional(rest) {
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a.startsWith("--")) {
+      if (!a.includes("=") && !BOOLEAN_LONG.has(a.slice(2))) i++;
+    } else if (a.startsWith("-") && a !== "-") {
+      for (let j = 1; j < a.length; j++) {
+        if (BOOLEAN_SHORT.has(a[j])) continue;
+        if (j === a.length - 1) i++;
+        break;
+      }
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+if (args[0] === "pr" && args[1] === "create" && !flags.some((a) => /^--head(=|$)|^-[A-Za-z]*H/.test(a))) {
+  const branch = currentBranch();
+  if (branch) args.push("--head", branch);
+}
+
+if (
+  args[0] === "pr" &&
+  ["view", "checks", "diff", "comment", "edit", "ready"].includes(args[1]) &&
+  !hasPositional(flags.slice(2))
+) {
+  const branch = currentBranch();
+  if (branch) args.push(branch);
 }
 
 // Read stdin only when a body is requested from it and it is not a terminal,

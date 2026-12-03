@@ -68,8 +68,6 @@ def test_create_argv(monkeypatch, tmp_path):
     [
         Mount(Path("/var/run/docker.sock"), "/var/run/docker.sock"),
         Mount(Path("/anywhere/docker.sock"), "/sock"),
-        Mount(Path.home() / ".pi", "/x"),
-        Mount(Path.home() / ".pi" / "agent", "/x"),
     ],
 )
 def test_create_refuses_dangerous_mounts(monkeypatch, mount):
@@ -77,6 +75,59 @@ def test_create_refuses_dangerous_mounts(monkeypatch, mount):
     with pytest.raises(EngineError):
         ColimaEngine().create(make_container(mounts=(mount,)))
     assert rec.calls == []
+
+
+@pytest.fixture
+def user_home(tmp_path, monkeypatch):
+    """A stand-in for the Mac user's home, so nothing real is resolved."""
+    home = tmp_path / "Users" / "me"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+# (case, source as a function of (user home, $SPRINGFORM_HOME), what it exposes)
+REFUSED_MOUNTS = [
+    ("~", lambda h, s: h, ".pi"),
+    ("/", lambda h, s: Path("/"), ".pi"),
+    ("/Users", lambda h, s: h.parent, ".pi"),
+    ("~/.ssh", lambda h, s: h / ".ssh", ".ssh"),
+    ("~/.config", lambda h, s: h / ".config", "gh"),
+    ("~/.config/gh", lambda h, s: h / ".config" / "gh", "gh"),
+    ("~/.pi", lambda h, s: h / ".pi", ".pi"),
+    ("~/.pi/agent", lambda h, s: h / ".pi" / "agent", ".pi"),
+    ("~/.colima", lambda h, s: h / ".colima", "docker.sock"),
+    ("$SPRINGFORM_HOME", lambda h, s: s, "keys"),
+    ("$SPRINGFORM_HOME/keys/x", lambda h, s: s / "keys" / "x", "keys"),
+    ("$SPRINGFORM_HOME/relay", lambda h, s: s / "relay", "relay"),
+]
+
+
+@pytest.mark.parametrize(
+    ("source", "exposes"), [c[1:] for c in REFUSED_MOUNTS], ids=[c[0] for c in REFUSED_MOUNTS]
+)
+def test_forbid_mount_refuses(user_home, springform_home, source, exposes):
+    with pytest.raises(EngineError, match=f"would expose .*{exposes}"):
+        eng.forbid_mount(Mount(source(user_home, springform_home), "/data"))
+
+
+def test_forbid_mount_refuses_default_home(user_home, monkeypatch):
+    monkeypatch.delenv("SPRINGFORM_HOME")
+    with pytest.raises(EngineError, match="would expose .*keys"):
+        eng.forbid_mount(Mount(user_home / ".springform", "/data"))
+
+
+def test_forbid_mount_resolves_symlinks(user_home, tmp_path):
+    (user_home / ".ssh").mkdir()
+    link = tmp_path / "innocent"
+    link.symlink_to(user_home / ".ssh")
+    with pytest.raises(EngineError, match="would expose"):
+        eng.forbid_mount(Mount(link, "/data"))
+
+
+@pytest.mark.parametrize("sub", ["clone/x", "data", "base", "../elsewhere"])
+def test_forbid_mount_allows(user_home, springform_home, sub):
+    eng.forbid_mount(Mount(springform_home / sub, "/data"))
 
 
 def test_every_docker_call_uses_context(monkeypatch, tmp_path):

@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -60,6 +61,15 @@ def _host_gh(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def key_cleanup_commands(container_id: str, repo: str) -> str:
+    """The manual steps that finish a deploy-key removal GitHub refused."""
+    return (
+        f"  gh repo deploy-key list -R {repo}   # note the id of {key_title(container_id)!r}\n"
+        f"  gh repo deploy-key delete <key-id> -R {repo}\n"
+        f"  rm -r {paths.keys_dir(container_id)}"
+    )
+
+
 def add_deploy_key(container_id: str, repo: str) -> Path:
     """Generate a keypair and register it as a write-enabled deploy key on
     `repo` (owner/name). Returns the private key path. On failure no key files
@@ -67,7 +77,9 @@ def add_deploy_key(container_id: str, repo: str) -> Path:
     keys = paths.keys_dir(container_id)
     if keys.exists():
         raise GitHubError(
-            f"deploy key directory {keys} already exists; remove the container first"
+            f"{keys} is left over from an earlier removal that could not delete deploy key "
+            f"{key_title(container_id)!r} from GitHub. Delete it by hand, then retry:\n"
+            + key_cleanup_commands(container_id, repo)
         )
     keys.mkdir(parents=True, mode=0o700)
     private = private_key_path(container_id)
@@ -262,9 +274,6 @@ POLICY: dict[tuple[str, str], Command] = {
             base=("B", "branch"),
             draft=("d", None),
             dry_run=(None, None),
-            fill=("f", None),
-            fill_first=(None, None),
-            fill_verbose=(None, None),
             head=("H", "branch"),
             label=("l", "text"),
             milestone=("m", "text"),
@@ -308,13 +317,7 @@ POLICY: dict[tuple[str, str], Command] = {
         1,
     ),
     ("pr", "checks"): Command(
-        _flags(
-            fail_fast=(None, None),
-            interval=("i", "number"),
-            required=(None, None),
-            watch=(None, None),
-            **_JSON,
-        ),
+        _flags(required=(None, None), **_JSON),
         "ref",
         0,
         1,
@@ -412,7 +415,11 @@ def check(argv: list[str]) -> list[str]:
 # Relay server
 
 MAX_REQUEST_BYTES = 1 << 20
-GH_TIMEOUT_SECONDS = 600
+GH_TIMEOUT_SECONDS = 120
+# At most this many host `gh` processes per relay; a request that cannot get a
+# slot within BUSY_WAIT_SECONDS is answered "relay busy" rather than queued.
+MAX_CONCURRENT_GH = 4
+BUSY_WAIT_SECONDS = 5
 SECRET_HEADER = "X-Springform-Secret"
 
 # What the child `gh` inherits from the relay's environment. Everything else —
@@ -470,6 +477,7 @@ def make_server(
     repo: str, secret: str, gh: str, log: Path | None = None, port: int = 0
 ) -> ThreadingHTTPServer:
     """A relay bound to 127.0.0.1 (port 0 = any free port); call serve_forever()."""
+    slots = threading.BoundedSemaphore(MAX_CONCURRENT_GH)
 
     def record(line: str) -> None:
         if log is None:
@@ -533,7 +541,16 @@ def make_server(
                 record(f"refused: {e}")
                 self._result(1, b"", f"springform relay refused: {e}\n".encode())
                 return
-            code, out, err = run_gh(gh, repo, canonical, stdin)
+            if not slots.acquire(timeout=BUSY_WAIT_SECONDS):
+                record(f"busy: gh {json.dumps(canonical)}")
+                self._result(
+                    1, b"", b"springform relay busy: too many gh commands running; retry shortly\n"
+                )
+                return
+            try:
+                code, out, err = run_gh(gh, repo, canonical, stdin)
+            finally:
+                slots.release()
             record(f"ran (exit {code}): gh {json.dumps(canonical)}")
             self._result(code, out, err)
 
@@ -659,11 +676,21 @@ def stop_relay(container_id: str) -> None:
     paths.relay_file(container_id).unlink(missing_ok=True)
 
 
+def _log_path(container_id: str) -> Path:
+    return paths.relay_file(container_id).with_suffix(".log")
+
+
+def remove_relay_log(container_id: str) -> None:
+    """Delete the relay's audit log; kept across `down`, dropped on removal."""
+    _log_path(container_id).unlink(missing_ok=True)
+
+
 def _serve(container_id: str) -> None:
     config = json.loads(sys.stdin.buffer.read())
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    log = paths.relay_file(container_id).with_suffix(".log")
-    server = make_server(config["repo"], config["secret"], config["gh"], log=log)
+    server = make_server(
+        config["repo"], config["secret"], config["gh"], log=_log_path(container_id)
+    )
     print(json.dumps({"port": server.server_address[1]}), flush=True)
     devnull = os.open(os.devnull, os.O_RDWR)
     os.dup2(devnull, 0)

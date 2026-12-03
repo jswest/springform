@@ -121,14 +121,33 @@ class Engine(Protocol):
     def list_containers(self) -> list[ContainerState]: ...
 
 
-def _forbid_mount(m: Mount) -> None:
-    """SPEC §9: never the Docker socket, never the host's ~/.pi."""
+def _protected_paths() -> list[Path]:
+    """Host paths no bind mount may equal, sit inside, or contain (SPEC §9)."""
+    home = Path.home()
+    return [
+        home / ".pi",
+        home / ".ssh",
+        home / ".config" / "gh",
+        Path("/var/run/docker.sock"),
+        home / ".colima" / PROFILE / "docker.sock",
+        paths.home() / "keys",
+        paths.home() / "relay",
+    ]
+
+
+def forbid_mount(m: Mount) -> None:
+    """Refuse a bind source that is, is inside, or is a parent of a protected
+    path, so a mount of `~` or `$SPRINGFORM_HOME` cannot expose them either.
+    The clone dir and other children of `$SPRINGFORM_HOME` stay mountable."""
     src = m.source.expanduser().resolve()
-    pi = (Path.home() / ".pi").resolve()
     if src.name == "docker.sock" or m.target.endswith("docker.sock"):
         raise EngineError(f"refusing to mount the Docker socket ({m.source})")
-    if src == pi or pi in src.parents:
-        raise EngineError(f"refusing to mount host ~/.pi ({m.source})")
+    for protected in _protected_paths():
+        p = protected.resolve()
+        if src == p or p in src.parents or src in p.parents:
+            raise EngineError(
+                f"refusing to mount {m.source}: it would expose {protected} in the container"
+            )
 
 
 def _mount_arg(m: Mount) -> str:
@@ -218,7 +237,7 @@ class ColimaEngine:
 
     def create(self, container: Container) -> None:
         for m in container.mounts:
-            _forbid_mount(m)
+            forbid_mount(m)
         argv = self._docker(
             "create",
             "--name", container_name(container.id),

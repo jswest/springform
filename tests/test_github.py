@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import http.client
 import json
 import os
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,8 +22,16 @@ REPO = "owner/name"
 SECRET = "s3cret-for-this-container"
 
 # Echoes what it was given as JSON; exits 3 if any argument mentions "fail".
+# `--title=hold:<path>` creates <path>.started, then waits for <path>.release.
 FAKE_GH = f"""#!{sys.executable}
-import json, os, sys
+import json, os, sys, time
+for a in sys.argv:
+    if a.startswith("--title=hold:"):
+        path = a.split(":", 1)[1]
+        open(path + ".started", "w").close()
+        deadline = time.time() + 10
+        while not os.path.exists(path + ".release") and time.time() < deadline:
+            time.sleep(0.01)
 stdin = sys.stdin.read()
 print(json.dumps({{
     "argv": sys.argv[1:], "stdin": stdin, "env": dict(os.environ),
@@ -52,15 +62,23 @@ def fake_gh(monkeypatch, tmp_path):
     return gh
 
 
+@contextlib.contextmanager
+def serving(gh, log):
+    server = github.make_server(REPO, SECRET, str(gh), log=log)
+    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
+    thread.start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.fixture
 def relay(fake_gh, tmp_path):
     log = tmp_path / "relay.log"
-    server = github.make_server(REPO, SECRET, str(fake_gh), log=log)
-    thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
-    thread.start()
-    yield server.server_address[1], log
-    server.shutdown()
-    server.server_close()
+    with serving(fake_gh, log) as port:
+        yield port, log
 
 
 def post(port, payload, secret=SECRET, raw=None):
@@ -170,6 +188,33 @@ def test_host_token_never_reaches_child_response_or_log(relay):
         "__CF_USER_TEXT_ENCODING",
     }
     assert "GH_HOST" not in env
+
+
+def test_busy_relay_answers_instead_of_queueing(fake_gh, tmp_path, monkeypatch):
+    monkeypatch.setattr(github, "MAX_CONCURRENT_GH", 1)
+    monkeypatch.setattr(github, "BUSY_WAIT_SECONDS", 0.1)
+    hold = tmp_path / "hold"
+    log = tmp_path / "relay.log"
+    with serving(fake_gh, log) as port:
+        first = {}
+        thread = threading.Thread(
+            target=lambda: first.update(
+                result=run_via(port, ["issue", "create", "--title", f"hold:{hold}"])
+            )
+        )
+        thread.start()
+        for _ in range(1000):
+            if hold.with_suffix(".started").exists():
+                break
+            time.sleep(0.01)
+        code, out, err, _ = run_via(port, ["issue", "list"])
+        assert code == 1 and out == b""
+        assert err == b"springform relay busy: too many gh commands running; retry shortly\n"
+        hold.with_suffix(".release").touch()
+        thread.join(10)
+        assert first["result"][0] == 0
+        assert run_via(port, ["issue", "list"])[0] == 0  # the slot was released
+    assert "busy: gh" in log.read_text()
 
 
 def test_log_is_private(relay):
@@ -295,6 +340,28 @@ def test_add_failure_leaves_no_files(host_gh):
     assert not paths.keys_dir("c1").exists()
 
 
+def test_add_refuses_leftover_keys_dir_with_cleanup_steps(host_gh):
+    fake = host_gh()
+    paths.keys_dir("c1").mkdir(parents=True)
+    with pytest.raises(github.GitHubError) as e:
+        github.add_deploy_key("c1", REPO)
+    msg = str(e.value)
+    assert "left over from an earlier removal" in msg and "'springform-c1'" in msg
+    assert f"gh repo deploy-key list -R {REPO}" in msg
+    assert f"gh repo deploy-key delete <key-id> -R {REPO}" in msg
+    assert f"rm -r {paths.keys_dir('c1')}" in msg
+    assert fake.calls == []
+
+
+def test_remove_relay_log():
+    log = paths.relay_file("c1").with_suffix(".log")
+    log.parent.mkdir(parents=True)
+    log.write_text("audit")
+    github.remove_relay_log("c1")
+    assert not log.exists()
+    github.remove_relay_log("c1")
+
+
 def test_remove_deploy_key_twice(host_gh):
     host_gh()
     github.add_deploy_key("c1", REPO)
@@ -378,6 +445,42 @@ def test_stand_in_adds_head_for_pr_create(relay, tmp_path):
     assert json.loads(done.stdout)["argv"][-1] == "--head=feat/x"
     done = stand_in(["pr", "create", "-t", "T", "-H", "other"], port, cwd=checkout)
     assert json.loads(done.stdout)["argv"][-1] == "--head=other"
+
+
+@pytest.mark.parametrize(
+    ("args", "sent"),
+    [
+        (["pr", "view"], ["pr", "view", "feat/x"]),
+        (["pr", "view", "--json", "state", "-c"], ["pr", "view", "feat/x", "--json=state", "--comments"]),
+        (["pr", "checks", "-q", ".x", "--required"], ["pr", "checks", "feat/x", "--jq=.x", "--required"]),
+        (["pr", "diff", "--name-only"], ["pr", "diff", "feat/x", "--name-only"]),
+        (["pr", "comment", "-b", "hi"], ["pr", "comment", "feat/x", "--body=hi"]),
+        (["pr", "edit", "--title=T"], ["pr", "edit", "feat/x", "--title=T"]),
+        (["pr", "ready", "--undo"], ["pr", "ready", "feat/x", "--undo"]),
+        (["pr", "view", "7", "-c"], ["pr", "view", "7", "--comments"]),
+        (["pr", "view", "-c", "other"], ["pr", "view", "other", "--comments"]),
+        (["pr", "list"], ["pr", "list"]),
+    ],
+)
+@needs_node
+def test_stand_in_names_the_current_branch(relay, tmp_path, args, sent):
+    port, _ = relay
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", "-b", "feat/x", str(checkout)], check=True)
+    done = stand_in(args, port, cwd=checkout)
+    assert json.loads(done.stdout)["argv"] == sent
+
+
+@needs_node
+def test_stand_in_leaves_detached_head_alone(relay, tmp_path):
+    port, _ = relay
+    checkout = tmp_path / "checkout"
+    git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "x"], check=True)
+    subprocess.run([*git, "checkout", "-q", "--detach"], check=True)
+    done = stand_in(["pr", "view"], port, cwd=checkout)
+    assert json.loads(done.stdout)["argv"] == ["pr", "view"]
 
 
 @needs_node

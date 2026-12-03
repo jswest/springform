@@ -18,11 +18,21 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from springform import form, github, paths, repo, upstream
-from springform.engine import PROFILE, Container, Engine, EngineError, Forward, Mount
+from springform.engine import (
+    PROFILE,
+    Container,
+    Engine,
+    EngineError,
+    Forward,
+    Mount,
+    forbid_mount,
+)
 
 WORKSPACE = "/workspace"
 SUBAGENTS = "@tintinweb/pi-subagents"
 RELAY_PREFIX = "SPRINGFORM_RELAY_"
+# Who the guest commits as when the host has no git identity to borrow.
+DEFAULT_GIT_IDENTITY = ("springform", "springform@localhost")
 
 
 class UpError(Exception):
@@ -224,6 +234,7 @@ def up(
         data = data.expanduser().resolve()
         if not data.is_dir():
             raise UpError(f"--data directory not found: {data}")
+        forbid_mount(Mount(data, "/data"))
 
     binds = [p for p in (data, paths.clone_dir(cid) if mount_repo else None) if p]
     unshared = [p for p in binds if not engine.is_shared(p)]
@@ -242,6 +253,8 @@ def up(
             raise UpError(f"--github needs a GitHub repo; {repo_arg!r} is not one")
         if not gh_authenticated():
             raise UpError("--github needs the host's GitHub CLI logged in: run `gh auth login`")
+
+    git_name, git_email = repo.host_git_identity() or DEFAULT_GIT_IDENTITY
 
     state = form.check(engine, base_toml)
     if state.stale:
@@ -269,7 +282,12 @@ def up(
                 lambda: github.remove_deploy_key(cid, slug),
             )
             relay = github.start_relay(cid, slug)
-            rollback.add("stopped the GitHub relay", lambda: github.stop_relay(cid))
+
+            def forget_relay() -> None:
+                github.stop_relay(cid)
+                github.remove_relay_log(cid)
+
+            rollback.add("stopped the GitHub relay", forget_relay)
             guest_env |= relay.guest_env()
 
         mounts = []
@@ -307,6 +325,9 @@ def up(
         else:
             _guest(engine, cid, ["chown", "-R", f"{form.USER}:{form.USER}", WORKSPACE],
                    f"could not hand {WORKSPACE} to {form.USER}", user="root")  # fmt: skip
+        for setting, value in (("user.name", git_name), ("user.email", git_email)):
+            _guest(engine, cid, ["git", "config", "--global", setting, value],
+                   f"could not set the guest's git {setting}")  # fmt: skip
 
         if github_access:
             _guest(engine, cid, ["chmod", "700", f"{form.HOME}/.ssh"], "could not chmod ~/.ssh")
@@ -342,6 +363,7 @@ def up(
         f"  env:       {', '.join(env) or 'none'}"
         f"{f' (from {env_file})' if env else ''}\n"
         f"  upstream:  {url} (models: {', '.join(model_ids) or 'none'})\n"
+        f"  git:       commits as {git_name} <{git_email}>\n"
         "  github:    "
         + (
             f"wired: push to {slug} with a deploy key, `gh issue`/`gh pr` via the relay"

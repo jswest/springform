@@ -79,8 +79,8 @@ ALLOWED = [
         ["pr", "diff", "7", "--name-only", "--color=never"],
     ),
     (
-        ["pr", "checks", "7", "--watch", "-i", "5"],
-        ["pr", "checks", "7", "--watch", "--interval=5"],
+        ["pr", "checks", "7", "--required", "-q", ".x"],
+        ["pr", "checks", "7", "--required", "--jq=.x"],
     ),
     (["pr", "ready", "7", "--undo"], ["pr", "ready", "7", "--undo"]),
     (["pr", "create", "--help"], ["pr", "create", "--help"]),
@@ -184,6 +184,15 @@ REFUSED = {
     "json bad fields": ["issue", "list", "--json", "title body"],
     "color bad": ["pr", "diff", "--color", "rainbow"],
     "NUL": ["issue", "create", "-t", "a\0b"],
+    # These need local commits on the host, which the relay has none of.
+    "--fill": ["pr", "create", "--fill"],
+    "-f": ["pr", "create", "-f"],
+    "--fill-first": ["pr", "create", "--fill-first"],
+    "--fill-verbose": ["pr", "create", "--fill-verbose"],
+    # Long-lived host gh processes (relay load).
+    "--watch": ["pr", "checks", "7", "--watch"],
+    "--interval": ["pr", "checks", "7", "-i", "5"],
+    "--fail-fast": ["pr", "checks", "7", "--fail-fast"],
     "non-string": ["issue", "view", 3],
 }
 

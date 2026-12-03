@@ -63,13 +63,14 @@ def ps(engine: Engine) -> int:
 
 
 def _delete(engine: Engine, state: ContainerState) -> str | None:
-    """Remove the container, its clone, relay record, and deploy key.
+    """Remove the container, its clone, relay record and log, and deploy key.
 
     Local cleanup finishes even if GitHub refuses to delete the key; the
     returned message then names the key. `remove_deploy_key` keeps the local
     key files in that case, so the user can still retry by hand.
     """
     github.stop_relay(state.id)
+    github.remove_relay_log(state.id)
     engine.stop(state.id, rm=True)
     shutil.rmtree(paths.clone_dir(state.id), ignore_errors=True)
     if not paths.keys_dir(state.id).exists():
@@ -77,7 +78,10 @@ def _delete(engine: Engine, state: ContainerState) -> str | None:
     try:
         github.remove_deploy_key(state.id, state.repo)
     except github.GitHubError as e:
-        return f"deploy key {github.key_title(state.id)!r} was NOT removed: {e}"
+        return (
+            f"deploy key {github.key_title(state.id)!r} was NOT removed: {e}\n"
+            f"finish by hand:\n{github.key_cleanup_commands(state.id, state.repo)}"
+        )
     return None
 
 
@@ -107,6 +111,11 @@ def down(engine: Engine, container_id: str | None, *, all_: bool = False, rm: bo
             github.stop_relay(state.id)
             engine.stop(state.id)
             print(f"stopped {state.id}")
+    if not rm:
+        print(
+            "note: springform cannot restart a stopped container yet (see #21), and "
+            "`down --rm` discards unpushed work in a snapshot container's /workspace"
+        )
     return _finish(failures)
 
 

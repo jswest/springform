@@ -64,6 +64,7 @@ def world(fake_engine, springform_home, tmp_path, monkeypatch):
         real_create(container)
 
     monkeypatch.setattr(repo, "clone", clone)
+    monkeypatch.setattr(repo, "host_git_identity", lambda: None)
     monkeypatch.setattr(github, "add_deploy_key", add_key)
     monkeypatch.setattr(github, "remove_deploy_key", remove_key)
     monkeypatch.setattr(github, "start_relay", start_relay)
