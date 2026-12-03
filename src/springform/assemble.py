@@ -217,9 +217,8 @@ def up(
             raise UpError("--github needs the host's GitHub CLI logged in: run `gh auth login`")
 
     git_name, git_email = repo.host_git_identity() or DEFAULT_GIT_IDENTITY
+    state = form.check(engine, base_toml)  # also rejects a malformed base.toml
     url, model_ids = upstream.resolve(base_toml, upstream_url, models)
-
-    state = form.check(engine, base_toml)
     if state.stale:
         if not auto_prebake:
             raise UpError(

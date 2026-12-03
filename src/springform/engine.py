@@ -125,6 +125,13 @@ def _protected_paths() -> list[Path]:
         home / ".pi",
         home / ".ssh",
         home / ".config" / "gh",
+        home / ".git-credentials",
+        home / ".netrc",
+        home / ".aws",
+        home / ".gnupg",
+        home / ".kube",
+        home / ".docker",
+        home / "Library" / "Keychains",
         Path("/var/run/docker.sock"),
         home / ".colima" / PROFILE / "docker.sock",
         paths.home() / "keys",
@@ -132,16 +139,24 @@ def _protected_paths() -> list[Path]:
     ]
 
 
+def _folded(path: Path) -> tuple[str, ...]:
+    return tuple(part.casefold() for part in path.parts)
+
+
 def forbid_mount(m: Mount) -> None:
     """Refuse a bind source that is, is inside, or is a parent of a protected
     path, so a mount of `~` or `$SPRINGFORM_HOME` cannot expose them either.
-    The clone dir and other children of `$SPRINGFORM_HOME` stay mountable."""
+    The clone dir and other children of `$SPRINGFORM_HOME` stay mountable.
+    Paths are compared case-insensitively: on a default macOS volume `~/.SSH`
+    is `~/.ssh`, and `resolve()` does not normalise case."""
     src = m.source.expanduser().resolve()
     if src.name == "docker.sock" or m.target.endswith("docker.sock"):
         raise EngineError(f"refusing to mount the Docker socket ({m.source})")
+    src_parts = _folded(src)
     for protected in _protected_paths():
-        p = protected.resolve()
-        if src == p or p in src.parents or src in p.parents:
+        p_parts = _folded(protected.resolve())
+        shared = min(len(src_parts), len(p_parts))
+        if src_parts[:shared] == p_parts[:shared]:
             raise EngineError(
                 f"refusing to mount {m.source}: it would expose {protected} in the container"
             )

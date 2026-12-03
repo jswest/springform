@@ -99,6 +99,10 @@ REFUSED_MOUNTS = [
     ("$SPRINGFORM_HOME", lambda h, s: s, "keys"),
     ("$SPRINGFORM_HOME/keys/x", lambda h, s: s / "keys" / "x", "keys"),
     ("$SPRINGFORM_HOME/relay", lambda h, s: s / "relay", "relay"),
+    ("~/.SSH (case variant)", lambda h, s: h / ".SSH", ".ssh"),
+    ("~/.Config/GH (case variant)", lambda h, s: h / ".Config" / "GH", "gh"),
+    ("~/.aws", lambda h, s: h / ".aws", ".aws"),
+    ("~/Library", lambda h, s: h / "Library", "Keychains"),
 ]
 
 

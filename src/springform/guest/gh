@@ -26,6 +26,7 @@ const flags = args.slice(0, args.includes("--") ? args.indexOf("--") : args.leng
 
 // The host's gh runs outside any checkout, so "the PR for the current branch"
 // only works if the branch is named. Detached HEAD: leave it to the relay's gh.
+// So is an all-digit branch name, which gh would read as a PR number.
 function currentBranch() {
   try {
     return execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
@@ -70,7 +71,7 @@ if (
   !hasPositional(flags.slice(2))
 ) {
   const branch = currentBranch();
-  if (branch) args.push(branch);
+  if (branch && !/^[0-9]+$/.test(branch)) args.push(branch);
 }
 
 // Read stdin only when a body is requested from it and it is not a terminal,

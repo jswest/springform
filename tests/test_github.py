@@ -470,6 +470,15 @@ def test_stand_in_names_the_current_branch(relay, tmp_path, args, sent):
 
 
 @needs_node
+def test_stand_in_does_not_pass_an_all_digit_branch_as_a_pr_number(relay, tmp_path):
+    port, _ = relay
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", "-q", "-b", "123", str(checkout)], check=True)
+    done = stand_in(["pr", "view"], port, cwd=checkout)
+    assert json.loads(done.stdout)["argv"] == ["pr", "view"]
+
+
+@needs_node
 def test_stand_in_leaves_detached_head_alone(relay, tmp_path):
     port, _ = relay
     checkout = tmp_path / "checkout"
