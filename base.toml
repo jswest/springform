@@ -1,0 +1,20 @@
+# Pinned contents of the FORM (SPEC §7). `springform prebake` renders a
+# Dockerfile from this and builds the form image; it is reviewable, so commit it.
+#
+# `up` refuses to start from a stale/missing form unless --auto-prebake is set,
+# so every version below is pinned, never "latest".
+
+[form]
+# Agent toolchain, baked so a cold start is a container start, not an install.
+node = "24.5.0"            # Node the guest's pi runs on (selects the base image tag)
+pi = "1.0.0"               # @earendil-works/pi-coding-agent, installed `global`
+pi_subagents = "0.19.0"    # @tintinweb/pi-subagents, installed into guest ~/.pi/agent
+uv = "latest"              # TODO: pin before the first prebake
+tools = ["git", "curl", "ca-certificates"]
+
+[upstream]
+# Where guest pi looks for its model server (SPEC §6). springform only supplies
+# the route and writes this URL; it never starts or checks what is listening.
+url = "http://host.docker.internal:11434/v1"
+# pi needs model ids up front (SPEC §13, Open Q-D).
+models = ["qwen2.5-coder:7b"]
