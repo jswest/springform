@@ -523,7 +523,8 @@ $SPRINGFORM_HOME/
     upstream.py      # models.json writer (§6)
     github.py        # deploy-key lifecycle + relay server and policy (§6.1)
     guest/gh         # the stand-in `gh` baked into the form (§6.1)
-    state.py         # $SPRINGFORM_HOME layout + label-based ps (§10)
+    paths.py         # $SPRINGFORM_HOME layout (§10)
+    state.py         # label-based ps + lifecycle verbs (§10)
   tests/             # run against a fake Engine; no Docker required
 ```
 
