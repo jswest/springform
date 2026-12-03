@@ -193,9 +193,8 @@ set and the image store both survive `colima stop`/`start`.
 
 **Preflight is fail-loud.** If `colima` or `docker` is missing, `springform`
 says exactly what to install and exits. If the `springform` VM does not exist
-or is stopped, `up` refuses and prints the exact `colima start` command above
-rather than starting a VM unasked. (`prebake` runs no preflight of its own: with
-the VM down it fails with docker's error instead.)
+or is stopped, `up` and `prebake` refuse and print the exact `colima start`
+command above rather than starting a VM unasked.
 
 **Unshared paths fail silently in Docker, so `springform` must check.**
 Verified: bind-mounting a Mac directory the VM does not share produces an
@@ -462,8 +461,9 @@ The relay is the policy point:
 The stand-in covers what the host cannot know, since the host's `gh` runs
 outside any checkout: for `pr create` without `--head`, it adds the guest
 checkout's current branch, and for `pr view|checks|diff|comment|edit|ready`
-without a PR number it targets the current branch. (On a detached HEAD it adds
-nothing and leaves it to `gh`.) It reads stdin only for `--body-file -`.
+without a PR number it targets the current branch. (On a detached HEAD, or a branch whose
+name is all digits — which `gh` would read as a PR number — it adds nothing
+and leaves it to `gh`.) It reads stdin only for `--body-file -`.
 
 A hijacked agent can therefore do, at worst, what the allowlist permits on one
 repo, for as long as the container lives — it cannot walk off with a credential
@@ -581,11 +581,16 @@ Carried directly from Pi `containerization.md` and made `springform`'s defaults:
   auto-exported. `springform` prints the names of the variables it passes.
 - **Protected paths are never mounted.** A `--data` source (or any bind mount)
   is refused if it equals, is inside, or **contains** any of: `~/.pi`, `~/.ssh`,
-  `~/.config/gh`, `/var/run/docker.sock`, the VM's own
-  `~/.colima/springform/docker.sock`, `$SPRINGFORM_HOME/keys`, or
-  `$SPRINGFORM_HOME/relay` — so mounting `~` or `$SPRINGFORM_HOME` itself is
-  refused too. The clone dir and other children of `$SPRINGFORM_HOME` stay
-  mountable. Any `docker.sock` source or target is refused outright.
+  `~/.config/gh`, `~/.git-credentials`, `~/.netrc`, `~/.aws`, `~/.gnupg`,
+  `~/.kube`, `~/.docker`, `~/Library/Keychains`, `/var/run/docker.sock`, the
+  VM's own `~/.colima/springform/docker.sock`, `$SPRINGFORM_HOME/keys`, or
+  `$SPRINGFORM_HOME/relay` — so mounting `~`, `~/Library`, or
+  `$SPRINGFORM_HOME` itself is refused too. Paths are compared
+  case-insensitively (`~/.SSH` is `~/.ssh` on a default macOS volume). The
+  clone dir and other children of `$SPRINGFORM_HOME` stay mountable. Any
+  `docker.sock` source or target is refused outright. This list is a backstop
+  for known credential stores, not a sandbox: what you pass to `--data` is
+  still yours to choose.
 - **Mounts are shown.** Every `--data` mount and `--mount-repo` is printed at
   `up` and in `ps`, with rw/ro, so nothing is silent.
 - **No implicit credentials.** The host-side clone uses host `gh`/ssh auth and
@@ -669,7 +674,7 @@ the container; it is deleted immediately after.)
     test_{assemble,cli,engine,form,github,github_policy,paths,repo,state,upstream}.py
 ```
 
-**Deps.** Core = `rich` (declared; output is currently plain `print`). `dev` group = `pytest`, `ruff`. No engine
+**Deps.** No runtime dependencies (stdlib only). `dev` group = `pytest`, `ruff`. No engine
 extras: `colima` and `docker` are host CLIs, checked at preflight.
 
 ---

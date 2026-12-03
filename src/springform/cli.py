@@ -78,6 +78,7 @@ def _check_args(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 
 
 def _prebake(args, engine):
+    engine.preflight()
     print(form.prebake(engine, form.find_base_toml()))
     return 0
 

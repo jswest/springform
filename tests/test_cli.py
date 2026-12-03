@@ -80,7 +80,7 @@ def test_prebake_prints_tag(engine, capsys):
     assert cli.main(["prebake"]) == 0
     tag = capsys.readouterr().out.strip()
     assert tag.startswith("springform/form:")
-    assert engine.methods() == ["build_form"] and tag in engine.forms
+    assert engine.methods() == ["preflight", "build_form"] and tag in engine.forms
 
 
 def test_up_through_main(world, engine, monkeypatch, capsys):
