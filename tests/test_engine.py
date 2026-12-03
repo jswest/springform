@@ -115,9 +115,11 @@ def test_exec_returns_exit_code_and_flags(monkeypatch):
     assert e.exec("a", ["false"]) == 3
     e.exec("a", ["bash"], tty=True)
     e.exec("a", ["cat"], input=b"hi")
+    e.exec("a", ["chown"], user="root")
     assert rec.argvs[0] == [*CTX, "exec", "springform-a", "false"]
     assert rec.argvs[1] == [*CTX, "exec", "-it", "springform-a", "bash"]
     assert rec.argvs[2] == [*CTX, "exec", "-i", "springform-a", "cat"]
+    assert rec.argvs[3] == [*CTX, "exec", "--user", "root", "springform-a", "chown"]
     assert rec.calls[2][1]["input"] == b"hi"
 
 

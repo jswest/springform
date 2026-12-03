@@ -114,6 +114,7 @@ class Engine(Protocol):
         *,
         tty: bool = False,
         input: bytes | None = None,
+        user: str | None = None,
     ) -> int: ...
     def logs(self, container_id: str, *, follow: bool = False) -> Iterator[str]: ...
     def inspect(self, container_id: str) -> ContainerState | None: ...
@@ -265,8 +266,11 @@ class ColimaEngine:
         *,
         tty: bool = False,
         input: bytes | None = None,
+        user: str | None = None,
     ) -> int:
         flags = ["-it"] if tty else ["-i"] if input is not None else []
+        if user is not None:
+            flags += ["--user", user]
         cmd = self._docker("exec", *flags, container_name(container_id), *argv)
         # Output goes straight to the caller's stdout/stderr; only the code returns.
         return subprocess.run(cmd, input=input, check=False).returncode

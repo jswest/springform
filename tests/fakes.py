@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
+from springform import assemble, form, paths
 from springform.engine import (
     LABEL_BRANCH,
     LABEL_FORM,
@@ -91,8 +93,9 @@ class FakeEngine:
         *,
         tty: bool = False,
         input: bytes | None = None,
+        user: str | None = None,
     ) -> int:
-        self.calls.append(("exec", container_id, argv, tty))
+        self.calls.append(("exec", container_id, argv, tty, user))
         self.exec_inputs.append((container_id, argv, input))
         return self.exec_codes.get(tuple(argv), 0)
 
@@ -117,3 +120,53 @@ class FakeEngine:
     def list_containers(self) -> list[ContainerState]:
         self.calls.append(("list_containers",))
         return [s for cid in self.containers if (s := self.inspect(cid))]
+
+
+# The world `up` runs in: a FakeEngine plus fake clone and GitHub (see the
+# `world` fixture in conftest).
+
+BASE_TOML = Path(__file__).parents[1] / "base.toml"
+SECRET = "relay-secret-do-not-print"
+CID = "jswest-bartleby"
+
+
+class World:
+    """The fake engine plus fake GitHub; every side effect lands in `engine.calls`."""
+
+    def __init__(self, engine, base_toml):
+        self.engine = engine
+        self.base_toml = base_toml
+        self.relays: set[str] = set()
+        self.env_files: list[tuple[str, int]] = []  # (content, mode) seen at create
+
+    def up(self, repo_arg="jswest/bartleby", **kw):
+        return assemble.up(self.engine, repo_arg, base_toml=self.base_toml, **kw)
+
+    def side_effects(self):
+        skip = {"preflight", "is_shared", "inspect", "form_exists"}
+        out = []
+        for c in self.engine.calls:
+            if c[0] in skip:
+                continue
+            out.append(f"exec {c[2][0]}" if c[0] == "exec" else c[0])
+        return out
+
+    def leftovers(self):
+        return {
+            "containers": set(self.engine.containers),
+            "relays": set(self.relays),
+            "keys": paths.keys_dir(CID).exists(),
+            "clone": paths.clone_dir(CID).exists(),
+            "env files": list(paths.home().glob(".env-*")),
+        }
+
+
+CLEAN = {"containers": set(), "relays": set(), "keys": False, "clone": False, "env files": []}
+
+
+def fresh_form(engine, base_toml):
+    paths.base_dir().mkdir(parents=True, exist_ok=True)
+    tag = form.current_tag(base_toml)
+    form.manifest_path().write_text(json.dumps({"tag": tag}))
+    engine.forms.add(tag)
+    return tag

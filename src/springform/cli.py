@@ -1,8 +1,6 @@
 """springform — blow a prebaked colima container form into a per-repo container.
 
-SKELETON. See SPEC.md. The substrate (colima, §4), the prebuilt-pi form (§7),
-and the host-owned upstream (§6) are decided; the verbs below are stubs that
-document the surface until they get built.
+See SPEC.md §8 for the surface. Each verb is a handler over an `Engine`.
 """
 
 from __future__ import annotations
@@ -10,10 +8,12 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
-from springform import state
+from springform import assemble, form, state
 from springform.engine import ColimaEngine, Engine, EngineError
 from springform.github import GitHubError
+from springform.repo import RepoError
 
 # (name, one-line help) — surface only. Order is roughly the lifecycle you walk
 # through. `up` is built separately below because it carries the flags.
@@ -80,9 +80,40 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _target(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    if bool(args.id) == args.all:
+def _check_args(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.cmd in ("down", "rm") and bool(args.id) == args.all:
         p.error(f"{args.cmd}: give a container id or --all (not both)")
+    if args.cmd == "up":
+        if args.shallow and args.full_history:
+            p.error("up: --shallow and --full-history are exclusive")
+        if args.data_ro and not args.data:
+            p.error("up: --data-ro needs --data")
+
+
+def _prebake(args, engine):
+    print(form.prebake(engine, assemble.find_base_toml()))
+    return 0
+
+
+def _up(args, engine):
+    return assemble.up(
+        engine,
+        args.repo,
+        base_toml=assemble.find_base_toml(),
+        env_file=Path(args.env).expanduser() if args.env else None,
+        data=Path(args.data) if args.data else None,
+        data_ro=args.data_ro,
+        forwards=args.forward,
+        upstream_url=args.upstream,
+        models=args.model,
+        github_access=args.github,
+        branch=args.branch,
+        commit=args.commit,
+        full_history=args.full_history,
+        mount_repo=args.mount_repo,
+        auto_prebake=args.auto_prebake,
+        name=args.name,
+    )
 
 
 def _down(args, engine):
@@ -98,9 +129,9 @@ def _exec(args, engine):
     return state.exec_(engine, args.id, command)
 
 
-# verb -> handler(args, engine). Verbs not listed print the skeleton stub;
-# wiring one is adding an entry here.
 _HANDLERS: dict[str, Callable[[argparse.Namespace, Engine], int]] = {
+    "prebake": _prebake,
+    "up": _up,
     "ps": lambda args, engine: state.ps(engine),
     "down": _down,
     "rm": _rm,
@@ -117,16 +148,13 @@ def make_engine() -> Engine:
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
-    handler = _HANDLERS.get(args.cmd)
-    if handler is None:
-        print(f"[springform: SKELETON] {' '.join(sys.argv)} — "
-              f"see SPEC.md §5/§6/§13. Verb '{args.cmd}' not yet wired.")
-        return 0
-    if args.cmd in ("down", "rm"):
-        _target(p, args)
+    _check_args(p, args)
     try:
-        return handler(args, make_engine())
-    except (EngineError, GitHubError, state.StateError) as e:
+        return _HANDLERS[args.cmd](args, make_engine())
+    except (
+        EngineError, GitHubError, state.StateError,
+        assemble.UpError, RepoError, form.FormError,
+    ) as e:  # fmt: skip
         print(f"springform: {e}", file=sys.stderr)
         return 1
 

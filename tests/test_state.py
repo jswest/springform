@@ -210,7 +210,7 @@ def test_exec_returns_exit_code(fake_engine):
     add(fake_engine, up=True)
     fake_engine.exec_codes[("false",)] = 3
     assert state.exec_(fake_engine, "jswest-bartleby", ["false"]) == 3
-    assert ("exec", "jswest-bartleby", ["false"], False) in fake_engine.calls
+    assert ("exec", "jswest-bartleby", ["false"], False, None) in fake_engine.calls
 
 
 def test_exec_needs_command(fake_engine):
@@ -222,7 +222,7 @@ def test_exec_needs_command(fake_engine):
 def test_shell_is_interactive_bash_in_workspace(fake_engine):
     add(fake_engine, up=True)
     state.shell(fake_engine, "jswest-bartleby")
-    *_, argv, tty = fake_engine.calls[-1]
+    *_, argv, tty, _user = fake_engine.calls[-1]
     assert tty and argv[0] == "bash" and "/workspace" in " ".join(argv)
 
 
