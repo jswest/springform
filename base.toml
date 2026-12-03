@@ -10,11 +10,12 @@ node = "24.5.0"            # Node the guest's pi runs on (selects the base image
 pi = "1.0.0"               # @earendil-works/pi-coding-agent, installed `global`
 pi_subagents = "0.19.0"    # @tintinweb/pi-subagents, installed into guest ~/.pi/agent
 uv = "latest"              # TODO: pin before the first prebake
-tools = ["git", "curl", "ca-certificates"]
+tools = ["git", "openssh-client", "curl", "ca-certificates"]
 
 [upstream]
+# Applied at `up`, not baked: nothing in this table affects the form hash.
 # Where guest pi looks for its model server (SPEC §6). springform only supplies
 # the route and writes this URL; it never starts or checks what is listening.
 url = "http://host.docker.internal:11434/v1"
-# pi needs model ids up front (SPEC §13, Open Q-D).
+# pi needs model ids up front; --model overrides (SPEC §6).
 models = ["qwen2.5-coder:7b"]

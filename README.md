@@ -17,9 +17,9 @@ springform up jswest/bartleby --env .env --data ~/bartleby-data
 ## Status
 
 Sketch. Decided: colima is the substrate (so the guest is Linux `arm64`), the
-form ships with `pi` prebuilt, and the model server stays on the host. Still
-open: a handful of colima specifics that need testing once it is installed
-([SPEC §13](SPEC.md#13-open-questions-for-review)).
+form ships with `pi` prebuilt, the model server stays on the host, the VM is a
+dedicated colima profile, and egress is open. No design questions are open; the
+build is tracked in [issue #1](https://github.com/jswest/springform/issues/1).
 
 ## Develop
 

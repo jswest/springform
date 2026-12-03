@@ -44,6 +44,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "(default from base.toml: host.docker.internal:11434)")
     up.add_argument("--model", metavar="ID", action="append", default=[],
                     help="repeatable; model id to list in guest pi's models.json")
+    up.add_argument("--github", action="store_true",
+                    help="push access + relayed `gh issue`/`gh pr` on this one repo (SPEC §6.1)")
     up.add_argument("--branch")
     up.add_argument("--commit", metavar="SHA", help="pin a checkout")
     up.add_argument("--shallow", action="store_true", help="shallow clone (default on)")

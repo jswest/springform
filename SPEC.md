@@ -31,21 +31,29 @@
 >    never installs, starts, probes, or manages whatever is listening there.
 >    There is no Ollama in the form and no model baked into it.
 >
+> 4. **The colima VM is dedicated.** `springform` uses its own colima profile,
+>    `springform`, which shares only `$SPRINGFORM_HOME` (and any `--data` roots)
+>    with the VM — not the home directory. It never uses the default profile.
+> 5. **Egress is open in v1,** and `up` says so. The guest holds no host
+>    credentials unless you pass them.
+> 6. **GitHub access goes through a relay; no GitHub token enters the guest.**
+>    With `up --github`, the guest's `gh` is a stand-in that forwards `issue`
+>    and `pr` commands to a small springform process on the host, which runs
+>    the real `gh` with the host's login, pinned to the one repo. `git push`
+>    uses a per-container deploy key. Both are revoked at `down --rm` (§6.1).
+>
 > **Still proposed (confirm before building):**
 >
-> 4. **Repo provisioning is host-side clone → inject.** `springform` clones on
->    the host using the **host's `gh` auth** (`jswest`, ssh protocol) and copies
->    the tree into the guest's working dir. The guest never sees a token or
->    private key — credentials stay on the host, matching the Pi
->    [containerization](../../.nvm/versions/node/v24.5.0/lib/node_modules/@earendil-works/pi-coding-agent/docs/containerization.md)
->    philosophy ("provider credentials remain on the host").
-> 5. **Environment is opt-in, never leaked.** `--env .env` names a host file
+> 7. **Repo provisioning is host-side clone → inject.** `springform` clones on
+>    the host using the **host's `gh`/ssh auth** and copies the tree into the
+>    guest's working dir, so the clone itself needs nothing from the guest.
+> 8. **Environment is opt-in, never leaked.** `--env .env` names a host file
 >    whose variables are passed into the guest. `springform` **does not**
 >    auto-export host secrets; only the named file's variables cross.
-> 6. **Data mount is explicit and shown.** `--data DIR` bind-mounts to guest
+> 9. **Data mount is explicit and shown.** `--data DIR` bind-mounts to guest
 >    `/data` (rw by default, `--data-ro` for read-only). No silent
 >    `~/.pi/agent` mounts — that would expose host credentials/sessions.
-> 7. **Published ports are explicit.** `--forward HOST:GUEST` publishes a guest
+> 10. **Published ports are explicit.** `--forward HOST:GUEST` publishes a guest
 >    port on the host. There is no default forward: the guest→host model-server
 >    path (§6) needs none.
 >
@@ -53,8 +61,9 @@
 > still affect whatever you expose to it — a rw mount, passed env, and network
 > egress. `springform` therefore (a) shows every mount and forward at start,
 > (b) treats `--env`/`--data` as explicit opt-ins, and (c) never mounts the host
-> `~/.pi/agent`. Egress scoping is a goal whose mechanism under colima is not
-> yet settled (§6, Open Question C).
+> `~/.pi/agent`. Egress is open (§6), so anything passed in `--env` should be
+> treated as able to leave the container — which is why GitHub access does not
+> travel that way.
 
 ---
 
@@ -138,8 +147,8 @@ The positional repo is GitHub-shorthand, resolved the way a person expects:
 
 Options: `--branch <ref>` (default: repo default branch), `--commit <sha>`
 (pin), `--shallow` (default on; full history off unless `--full-history`).
-Private repos work because the **host** does the clone with its own `gh` auth —
-the guest is never handed credentials (§9).
+Private repos clone because the **host** does the clone with its own `gh` auth;
+the guest gets GitHub access only under `up --github` (§6.1).
 
 **Container id.** `jswest/bartleby` → `jswest-bartleby`, used as the Docker
 container name with a `springform-` prefix. `--branch main` does not change the
@@ -152,18 +161,42 @@ id; a branch/commit is a *checkout* inside the container, not a new container.
 
 `springform` shells out to two host CLIs and has no Python hypervisor binding:
 
-- **`colima`** — to check the VM is running (`colima status`) and to start it.
+- **`colima`** — to check the dedicated VM is running and to read what it
+  shares (`colima status --profile springform`, `colima ssh`).
 - **`docker`** — for everything else (`build`, `create`, `cp`, `start`, `exec`,
-  `logs`, `stop`, `rm`), pointed at colima's Docker context.
+  `logs`, `stop`, `rm`).
 
-Both are host prerequisites (`brew install colima docker`); neither is installed
-on this machine today, so every colima-specific behavior below is **unverified
-until the first build** and marked as such.
+Both are host prerequisites (`brew install colima docker`). The behaviors below
+were checked on 2026-12-02 against colima 0.10.3.
+
+**A dedicated VM.** `springform` owns a colima profile named `springform` and
+never touches the default one. Every `docker` call passes
+`--context colima-springform` explicitly — it must not depend on, or change, the
+user's current Docker context. (Starting a profile makes colima switch the
+current context to it; that is colima's doing, and worth a line in the output.)
+
+The VM shares only `$SPRINGFORM_HOME` with the Mac, plus any extra roots a
+`--data` dir needs:
+
+```bash
+colima start --profile springform --mount ~/.springform:w [--mount <data-root>:w]
+```
+
+Verified: with `--mount` given, the home directory is *not* shared; the mount
+set and the image store both survive `colima stop`/`start`.
 
 **Preflight is fail-loud.** If `colima` or `docker` is missing, `springform`
-says exactly what to install and exits. If the VM is stopped, `up` and `prebake`
-refuse with the `colima start` command to run rather than starting a VM
-unasked (see Open Question B for the profile this should target).
+says exactly what to install and exits. If the `springform` VM does not exist
+or is stopped, `up` and `prebake` refuse and print the exact `colima start`
+command above rather than starting a VM unasked.
+
+**Unshared paths fail silently in Docker, so `springform` must check.**
+Verified: bind-mounting a Mac directory the VM does not share produces an
+*empty* directory in the container, with no error. Before creating a container,
+`springform` confirms every bind source (`--data`, and the clone dir under
+`--mount-repo`) is inside a path the VM shares. If not, it refuses and prints
+the `colima stop` + `colima start ... --mount <dir>:w` commands that add it —
+noting that restarting the VM stops every running springform container.
 
 **A thin `Engine` seam, one backend.** The code still talks to an internal
 interface so tests can run against a fake with no Docker present — but there is
@@ -173,9 +206,10 @@ dependency groups:
 ```python
 class Engine(Protocol):
     def preflight(self) -> None: ...                     # colima + docker present, VM up
+    def is_shared(self, host_path: Path) -> bool: ...    # is this path visible in the VM?
     def build_form(self, context: Path, tag: str) -> None: ...
     def form_exists(self, tag: str) -> bool: ...
-    def create(self, container: Container) -> None: ...  # env, mounts, ports, add-host
+    def create(self, container: Container) -> None: ...  # env, mounts, ports
     def inject(self, container_id: str, tree: Path, dest: str) -> None: ...
     def start(self, container_id: str) -> None: ...
     def stop(self, container_id: str, *, rm: bool = False) -> None: ...
@@ -203,25 +237,29 @@ Steps, in order, each fail-loud:
 1. **Preflight.** `colima` and `docker` present, VM running (§4). `git` present
    on host. Form image exists and is fresh (else refuse, or build with
    `--auto-prebake` — §7). Any `--forward` host port is free (refuse, don't
-   steal). `--env` file and `--data` dir exist.
-2. **Clone on host** into `~/.springform/clone/jswest-bartleby` using host
+   steal). `--env` file and `--data` dir exist, and every bind source is
+   shared into the VM (§4).
+2. **Clone on host** into `$SPRINGFORM_HOME/clone/jswest-bartleby` using host
    `gh`/ssh. Honor `--branch`/`--commit`/`--shallow`.
 3. **Create the container** from the form image with:
    - `--env-file` for the `--env` variables,
    - a bind mount of `--data` at guest `/data` (rw; `--data-ro` for ro),
    - `-p HOST:GUEST` for each `--forward`,
-   - the host-gateway alias the guest uses to reach the host (§6),
    - a long-lived idle command as PID 1 so `exec`/`shell` have something to
      attach to.
 4. **Inject the repo** — copy the staged clone into guest `/workspace`
    (`docker cp`), or bind-mount it under `--mount-repo` (§5.1). Then start.
+   Under `--github`, register the deploy key, start the relay, and set the
+   guest checkout's `origin` to the ssh URL (§6.1). Without it, `origin` is
+   left as cloned and pushes will simply fail in the guest.
 5. **Point `pi` at the host port** (§6): set the provider `baseUrl` in the
    guest's `~/.pi/agent/models.json` to the upstream URL, and verify
    `@tintinweb/pi-subagents` is present (it is, from the form — verify, don't
    reinstall).
 6. **Report ready.** Print the container id, the upstream URL as seen by the
    guest, every mount and published port, the names (not values) of the env
-   variables passed, and the exact `exec`/`shell` commands to drop in.
+   variables passed, whether GitHub access was wired, a line stating that
+   **egress is open**, and the exact `exec`/`shell` commands to drop in.
    **Stop** — the container is yours; `springform` does not start `pi` on your
    behalf.
 
@@ -232,7 +270,7 @@ silently replace a container.
 
 Default provisioning injects a *snapshot* of the clone — cheap and host-owned.
 `--mount-repo` instead **bind-mounts the host clone dir** at `/workspace` so
-edits write through to `~/.springform/clone/<id>`. Use this to iterate; use the
+edits write through to `$SPRINGFORM_HOME/clone/<id>`. Use this to iterate; use the
 default to stay in a clean snapshot. `springform` prints which mode is active.
 
 ---
@@ -250,13 +288,10 @@ not treat a dead port as an error — `up` succeeds and `pi` will report the
 connection failure itself if nothing is there.
 
 **The route.** Inside the container the host is addressed as
-`host.docker.internal`. `springform` passes
-`--add-host=host.docker.internal:host-gateway` on create so the name resolves
-regardless of colima's defaults. *(Unverified until first build: that the
-host-gateway address reaches a service bound to the Mac's `127.0.0.1`, which is
-how Ollama binds by default. If it does not, the fallback is
-`host.lima.internal` or asking the user to bind the server to `0.0.0.0` — see
-Open Question A.)*
+`host.docker.internal`. Colima provides that name itself; `springform` adds no
+`--add-host` flag. Verified: from a container in the `springform` VM,
+`host.docker.internal:11434` reaches an Ollama bound to the Mac's `127.0.0.1`,
+with no change to how the server binds.
 
 **The URL.** Default upstream is `http://host.docker.internal:11434/v1`.
 `--upstream URL` overrides it per `up`; `base.toml` `[upstream]` sets the
@@ -277,7 +312,7 @@ default. It is written into the guest's `~/.pi/agent/models.json`:
 
 The key is a dummy — `pi` requires one to list the provider. The one place the
 "doesn't care" rule leaks is `models`: `pi` needs model ids up front, so they
-come from `base.toml` `[upstream] models` or `--model` (Open Question D).
+come from `base.toml` `[upstream] models` or `--model`.
 
 **Published ports.** `--forward HOST:GUEST` is plain Docker port publishing —
 a service started *inside* the guest, exposed on the host. It is unrelated to
@@ -285,13 +320,56 @@ the upstream route and has no default. (The old `11434:11434` default is gone:
 publishing guest `11434` on the host would collide with the very server the
 guest is trying to reach.)
 
-**Egress.** The earlier design promised default egress restricted to the model
-gateway, with `--net` to open it. Under Docker-on-colima that is not free: a
-default bridge network has full egress, and an `--internal` network cuts off the
-host gateway too. Enforcing "upstream only" needs either firewall rules inside
-the colima VM or an internal network plus a small forwarding proxy. This is
-**unresolved** (Open Question C). Until it is, the spec does not claim scoped
-egress, and `up` must print the container's actual egress posture.
+**Egress is open.** A springform container can reach the whole internet. That
+is deliberate: an agent working on a repo needs `uv sync`, `npm install`, and
+`git fetch`, and an upstream-only default would break the first thing it tries.
+`up` prints this plainly. The consequence is that anything in `--env` can leave
+the container, which is why GitHub access goes through the relay (§6.1)
+instead of a token in the guest. A
+`--no-net` opt-in for runs carrying real secrets is possible later; not v1.
+
+### 6.1 GitHub access — `up --github`
+
+Opt-in, GitHub repos only. Two pieces, both scoped to the one repo and both
+torn down by `down --rm` / `rm`:
+
+**A deploy key for git.** `up` generates an ed25519 keypair under
+`$SPRINGFORM_HOME/keys/<id>/`, registers the public half on the repo as a
+write-enabled deploy key (`gh repo deploy-key add --allow-write`, run on the
+host), copies the private half into the guest's `~/.ssh`, and points `origin`
+at the ssh URL. GitHub's host keys are baked into the form's `known_hosts`.
+Removing the container deletes the key from GitHub and from disk. Registering a
+deploy key needs admin on the repo; if that fails, `up` refuses and says why.
+
+**A relay for `gh`.** The guest has no real `gh` and no token. Its `gh` is a
+stand-in script that sends its arguments and stdin to
+`http://host.docker.internal:<port>` and prints what comes back. On the host,
+`up` starts one small relay process per container, bound to `127.0.0.1` on a
+free port, which runs the real `gh` with the host's existing login and returns
+exit code, stdout, and stderr. `down` stops it; `ps` shows it.
+
+The relay is the policy point:
+
+- **One repo.** It forces the repo (`GH_REPO`) and rejects `-R`/`--repo`.
+- **An allowlist, not a denylist.** Only named `issue` and `pr` subcommands
+  with named flags pass: `issue` list/view/create/comment/edit/close/reopen,
+  and `pr` list/view/create/comment/edit/diff/checks/ready. Not `pr merge` —
+  a human merges. Not `gh api`, `repo`, `auth`, `secret`, or anything else.
+- **No host files, no browser.** Flags that read a path on the host
+  (`--body-file`, `--template`, …) or open a browser (`--web`) are rejected;
+  bodies travel over stdin.
+- **A per-container secret.** Every request must carry a random secret that
+  `up` generates and passes to that container alone, so another container or
+  local process cannot use the relay. The secret is worth exactly what the
+  relay allows, and dies with the container.
+
+The stand-in covers the one thing the host cannot know: for `pr create` without
+`--head`, it adds the guest checkout's current branch.
+
+A hijacked agent can therefore do, at worst, what the allowlist permits on one
+repo, for as long as the container lives — it cannot walk off with a credential
+that outlives it. A full HTTP proxy that the real `gh` and `git` talk to, with
+richer policy (no force-push, protected paths), remains future work (issue #12).
 
 ---
 
@@ -309,17 +387,20 @@ rendered Dockerfile.
 | base | a slim Debian-family Node image, `linux/arm64` | pinned tag in `base.toml` |
 | agent | **`pi` (global npm install)** — `@earendil-works/pi-coding-agent` | pinned semver |
 | subagents | **`@tintinweb/pi-subagents`** installed into guest `~/.pi/agent` (`pi install npm:@tintinweb/pi-subagents`) | pinned tag (e.g. `0.19.0`) |
-| toolchain | **`uv`**, `git`, `curl`, `ca-certificates` | pinned / distro |
+| toolchain | **`uv`**, `git`, `openssh-client`, `curl`, `ca-certificates` | pinned / distro |
+| GitHub | the stand-in `gh` (§6.1) on `PATH` — no real `gh` — and GitHub's ssh host keys in `known_hosts` | baked |
 | user | a non-root user owning `/workspace` and `~/.pi/agent` | fixed |
-| default config | a seed `~/.pi/agent/models.json` with the upstream provider stub (rewritten per `up`) | baked |
+| default config | a seed `~/.pi/agent/models.json` with an empty provider stub (filled in per `up`) | baked |
 
-No model server and no model weights are baked in (§6).
+No model server and no model weights are baked in (§6). The form is built
+from the `[form]` table only: `[upstream]` settings are applied at `up` and do
+not feed the form hash, so changing a model id never makes the form stale.
 
-`prebake` writes a manifest at `~/.springform/base/base.json` (pinned versions,
+`prebake` writes a manifest at `$SPRINGFORM_HOME/base/base.json` (pinned versions,
 image tag, `built_at`) alongside the rendered Dockerfile. The form is **stale**
 when the hash of the current `base.toml` rendering differs from the manifest's,
-or the tagged image is no longer in colima's image store (e.g. after
-`colima delete`). **`up` refuses to start from a stale or missing form unless
+or the tagged image is no longer in the VM's image store (it survives
+`colima stop`/`start`; deleting the profile removes it). **`up` refuses to start from a stale or missing form unless
 `--auto-prebake` is set.**
 
 **`base.toml` lives at the project root** and pins every version, so the form is
@@ -336,7 +417,7 @@ in `argparse` (matches `signet`; swap to `typer` only if needed):
 ```
 springform prebake            [re]build the form image (reads base.toml)
 springform up     <repo> [--env F] [--data D] [--data-ro] [--forward H:G]...
-                  [--upstream URL] [--model ID]...
+                  [--upstream URL] [--model ID]... [--github]
                   [--branch R] [--commit SHA] [--shallow|--full-history]
                   [--mount-repo] [--auto-prebake] [--name N]
 springform down   [<container>| --all] [--rm]
@@ -358,10 +439,12 @@ matching the drawer's boundary philosophy (open, don't auto-merge).
   fixed at create time, so adding one means `down --rm` + `up` (the old
   `forward` verb for adding ports to a live container is dropped — Docker can't).
 - `--upstream URL` — where guest `pi` looks for its model server (§6).
+- `--github` — give the guest push access and relayed `gh issue`/`gh pr` on
+  this one repo (§6.1).
 - `--auto-prebake` — build the form if missing/stale instead of refusing.
 - `--name N` — override the derived container id.
 
-`--net` is held back until egress scoping has a mechanism (Open Question C).
+There is no `--net` flag: egress is open (§6).
 
 ---
 
@@ -376,37 +459,46 @@ Carried directly from Pi `containerization.md` and made `springform`'s defaults:
   auto-exported. `springform` prints the names of the variables it passes.
 - **Mounts are shown.** Every `--data` mount and `--mount-repo` is printed at
   `up` and in `ps`, with rw/ro, so nothing is silent.
-- **Clone, don't expose, host git.** Private-repo access uses host `gh`
-  auth; the guest is handed a tree, not a key.
+- **No implicit credentials.** The host-side clone uses host `gh`/ssh auth and
+  hands the guest a tree, not a key. The guest never receives the host's `gh`
+  login, ssh keys, or agent.
+- **No GitHub token in the guest, ever.** Under `--github` the guest holds a
+  deploy key for one repo and a relay secret for one container; the host's
+  `gh` login stays on the host behind the relay's allowlist (§6.1). Protect
+  `main` on GitHub so a human still does the merge.
 - **No Docker socket in the guest.** The container never gets
   `/var/run/docker.sock`; that would be a route back to every other container
   and to the VM.
-- **Know what the VM can see.** A container sees only what `springform`
-  bind-mounts, but colima itself shares host directories into its VM (by
-  default, the home directory). That widens what a container escape reaches;
-  it is the main argument for a dedicated, narrowly mounted colima profile
-  (Open Question B). *(Default mount set unverified until first build.)*
-- **Egress** — see §6; not yet a guarantee.
+- **The VM sees almost nothing.** The dedicated `springform` VM shares only
+  `$SPRINGFORM_HOME` and explicitly added `--data` roots (§4) — not the home
+  directory — so even a container escape into the VM does not reach the rest
+  of the Mac's files.
+- **Egress is open** (§6). The guardrail is what you put in `--env`, not the
+  network.
 
 ---
 
 ## 10. State & lifecycle
 
 Docker (inside colima) is the source of truth for containers and the form
-image. **`~/.springform/`** holds only what Docker doesn't:
+image. **`$SPRINGFORM_HOME`** (default `~/.springform`) holds only what Docker
+doesn't, and is the one directory the VM always shares:
 
 ```
-~/.springform/
+$SPRINGFORM_HOME/
   base/                # rendered Dockerfile + base.json manifest for the form
   clone/<id>/          # host-side clone (gh/ssh), injected into the guest
+  keys/<id>/           # per-container deploy keypair (--github only)
+  relay/<id>.json      # relay pid, port (--github only)
 ```
 
 - **`ps`** = `docker ps -a` filtered on the `springform.*` labels; repo, branch,
   form tag, mounts, and ports all come from `docker inspect`. No separate
   handle file to drift out of sync.
 - **`exec`/`shell`/`logs`** are `docker exec` / `docker exec -it` / `docker logs`.
-- **`down`** stops the container; **`down --rm`** and **`rm`** delete it and its
-  `clone/<id>/`. Neither touches the form image.
+- **`down`** stops the container and its relay; **`down --rm`** and **`rm`**
+  delete the container, its `clone/<id>/`, and — under `--github` — its deploy
+  key, on GitHub and on disk. Neither touches the form image.
 - **`up --rm`** (one-shot) is deferred — it needs a command to run, and `up`
   deliberately doesn't run one (§8).
 
@@ -429,7 +521,9 @@ image. **`~/.springform/`** holds only what Docker doesn't:
     repo.py          # repo-ref resolution + host-side clone (§3)
     assemble.py      # up: preflight → clone → create → inject → wire → report (§5)
     upstream.py      # models.json writer (§6)
-    state.py         # ~/.springform layout + label-based ps (§10)
+    github.py        # deploy-key lifecycle + relay server and policy (§6.1)
+    guest/gh         # the stand-in `gh` baked into the form (§6.1)
+    state.py         # $SPRINGFORM_HOME layout + label-based ps (§10)
   tests/             # run against a fake Engine; no Docker required
 ```
 
@@ -446,6 +540,8 @@ extras: `colima` and `docker` are host CLIs, checked at preflight.
 - A macOS guest, and repos that need a macOS toolchain inside the container.
 - Multi-arch / x86 emulation.
 - Other runtimes (podman, containerd/nerdctl, Docker Desktop) — colima only.
+- Scoped egress, and a full host-side GitHub proxy with richer policy
+  (issue #12) — v1 has the `gh` relay only.
 - A container registry or cross-machine push/pull of forms — the form is
   local-only and rebuilt by `prebake`.
 - Changing a running container's mounts, ports, or upstream — `down --rm` +
@@ -457,32 +553,23 @@ extras: `colima` and `docker` are host CLIs, checked at preflight.
 
 ## 13. Open questions for review
 
-Closed 2026-12-02: Ollama ownership (host, and `springform` is agnostic — §6);
-engine (colima — §4); the default starter model (none is baked — §7).
+None blocking. Closed 2026-12-02:
 
-- **A — Host reachability under colima.** Does `host.docker.internal` via
-  `host-gateway` reach a server bound to the Mac's loopback, or does it need
-  `host.lima.internal` / a `0.0.0.0` bind? Settle by testing at first build;
-  it decides the default upstream host in §6.
-- **B — Colima profile.** Use the user's default colima profile, or a dedicated
-  `springform` profile whose VM mounts only `~/.springform` and the `--data`
-  dirs? Dedicated is safer (§9) but means a second VM and that `--data` dirs
-  must be known to the VM. Also: should `up` ever start a stopped VM itself?
-  Spec currently says refuse.
-- **C — Egress scoping.** Firewall rules in the VM, an internal network plus a
-  forwarding proxy, or accept open egress in v1 and say so at `up`? Until
-  answered, `--net` stays out of the CLI.
-- **D — Model ids.** `pi` needs model ids in `models.json` even though
-  `springform` doesn't care what serves them. `base.toml` default plus
-  `--model`, or leave `models` empty and let the user edit it in the guest?
-- **E — Form staleness policy.** `up` *refuses* on a missing/stale form vs.
-  *auto-prebakes*. Spec defaults to refuse + `--auto-prebake`; confirm.
-- **F — `~/.springform` location.** Fixed, or configurable via
-  `$SPRINGFORM_HOME` (parallels `$SIGNET_DRAWER`)?
+- **Model server** — on the host; `springform` is agnostic (§6).
+- **Engine** — colima, in a dedicated `springform` profile with narrow mounts (§4).
+- **Host reachability** — colima's built-in `host.docker.internal`, verified
+  against a loopback-bound Ollama (§6).
+- **Egress** — open in v1, stated at `up` (§6).
+- **GitHub access** — `up --github`: a per-container deploy key for git and a
+  host-side `gh` relay for issues and PRs; no token in the guest (§6.1).
+- **Model ids** — `base.toml` `[upstream] models`, overridable with `--model`;
+  not part of the form hash (§7).
+- **Stale form** — `up` refuses unless `--auto-prebake` (§7).
+- **State dir** — `$SPRINGFORM_HOME`, default `~/.springform` (§10).
+
+Not tested: that deleting the colima profile removes the form image (assumed).
 
 ---
 
-*Sketch, not code. The substrate (colima, §4), the prebuilt-`pi` form (§7), and
-the host-owned, don't-care upstream (§6) are decided. The colima behaviors
-marked unverified are the first things to test once `colima` and `docker` are
-installed.*
+*Sketch, not code. Every design question above is decided; what remains is the
+build (issue #1).*
