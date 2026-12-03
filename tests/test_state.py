@@ -24,14 +24,14 @@ def relays(monkeypatch):
     monkeypatch.setattr(
         github,
         "relay_status",
-        lambda i: github.RelayStatus(1, 9, True) if i in calls.running else None,
+        lambda i: True if i in calls.running else None,
     )
     return calls
 
 
 def add(engine, cid="jswest-bartleby", *, up=False, repo="jswest/bartleby", **kw):
     engine.containers[cid] = Container(
-        id=cid, image=FORM, repo=repo, branch="main", form=FORM, **kw
+        id=cid, image=FORM, repo=repo, branch="main", **kw
     )
     if up:
         engine.running.add(cid)

@@ -1,6 +1,6 @@
 import pytest
 
-from springform import assemble, cli, github
+from springform import cli, form, github
 from springform.engine import EngineError
 from tests.test_state import add
 
@@ -84,20 +84,20 @@ def test_prebake_prints_tag(engine, capsys):
 
 
 def test_up_through_main(world, engine, monkeypatch, capsys):
-    monkeypatch.setattr(assemble, "find_base_toml", lambda: world.base_toml)
+    monkeypatch.setattr(form, "find_base_toml", lambda: world.base_toml)
     assert cli.main(["up", "jswest/bartleby", "--name", "x", "--mount-repo"]) == 0
     assert "container x is ready" in capsys.readouterr().out
     assert "x" in engine.containers
 
 
 def test_up_refusal_is_one_line_error(world, monkeypatch, capsys):
-    monkeypatch.setattr(assemble, "find_base_toml", lambda: world.base_toml)
+    monkeypatch.setattr(form, "find_base_toml", lambda: world.base_toml)
     assert cli.main(["up", "jswest/bartleby", "--env", "/no/such.env"]) == 1
     assert capsys.readouterr().err == "springform: --env file not found: /no/such.env\n"
 
 
 def test_up_bad_repo_is_one_line_error(world, monkeypatch, capsys):
-    monkeypatch.setattr(assemble, "find_base_toml", lambda: world.base_toml)
+    monkeypatch.setattr(form, "find_base_toml", lambda: world.base_toml)
     assert cli.main(["up", "./no/such/repo"]) == 1
     assert capsys.readouterr().err.startswith("springform: local repo path does not exist")
 

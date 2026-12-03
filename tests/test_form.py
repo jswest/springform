@@ -180,3 +180,14 @@ def test_corrupt_manifest_is_stale(fake_engine, base_toml):
     form.prebake(fake_engine, base_toml)
     (paths.base_dir() / "base.json").write_text("not json")
     assert form.check(fake_engine, base_toml).stale
+
+
+def test_find_base_toml_prefers_cwd(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "base.toml").write_text("")
+    assert form.find_base_toml() == tmp_path / "base.toml"
+
+
+def test_find_base_toml_falls_back_to_source_tree(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert form.find_base_toml() == REPO_BASE_TOML

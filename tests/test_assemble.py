@@ -6,7 +6,7 @@ import pytest
 from springform import assemble, form, github, paths, repo
 from springform.assemble import UpError, parse_env_file
 from springform.engine import EngineError, Mount
-from tests.fakes import BASE_TOML, CID, CLEAN, SECRET
+from tests.fakes import CID, CLEAN, SECRET
 from tests.test_state import add
 
 # --------------------------------------------------------------------------
@@ -202,7 +202,7 @@ def test_refuses_github_on_non_github_repo(world):
 
 
 def test_refuses_github_without_gh_login(world, monkeypatch):
-    monkeypatch.setattr(assemble, "gh_authenticated", lambda: False)
+    monkeypatch.setattr(github, "gh_authenticated", lambda: False)
     refusal(world, "gh auth login", github_access=True)
 
 
@@ -453,17 +453,3 @@ def test_partial_rollback_says_what_was_left_behind(world, monkeypatch):
     left = world.leftovers()
     assert left["containers"] == set() and left["relays"] == set() and not left["clone"]
 
-
-# --------------------------------------------------------------------------
-# base.toml lookup
-
-
-def test_find_base_toml_prefers_cwd(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    write(tmp_path / "base.toml", "")
-    assert assemble.find_base_toml() == tmp_path / "base.toml"
-
-
-def test_find_base_toml_falls_back_to_source_tree(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert assemble.find_base_toml() == BASE_TOML

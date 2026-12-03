@@ -13,11 +13,11 @@ from __future__ import annotations
 import shutil
 import sys
 
-from springform import github, paths
+from springform import SpringformError, github, paths
 from springform.engine import ContainerState, Engine, Mount
 
 
-class StateError(Exception):
+class StateError(SpringformError):
     """A lifecycle verb failed; the message is one line for the user."""
 
 
@@ -52,7 +52,7 @@ def ps(engine: Engine) -> int:
             c.repo or "-",
             c.branch or "-",
             "running" if c.running else "stopped",
-            "-" if relay is None else "running" if relay.running else "dead",
+            "-" if relay is None else "running" if relay else "dead",
             ", ".join(map(_mount, c.mounts)) or "-",
             ", ".join(f"{f.host}->{f.guest}" for f in c.forwards) or "-",
         ))  # fmt: skip

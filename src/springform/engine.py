@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
-from springform import paths
+from springform import SpringformError, paths
 
 PROFILE = "springform"
 DOCKER_CONTEXT = "colima-springform"
@@ -29,7 +29,7 @@ LABEL_FORM = "springform.form"
 _SHARED_FSTYPES = {"virtiofs", "9p", "fuse.sshfs", "sshfs", "vboxsf"}
 
 
-class EngineError(RuntimeError):
+class EngineError(SpringformError):
     """Preflight or engine failure; the message says what to do about it."""
 
 
@@ -63,7 +63,6 @@ class Container:
     image: str
     repo: str
     branch: str
-    form: str
     env_file: Path | None = None
     mounts: tuple[Mount, ...] = ()
     forwards: tuple[Forward, ...] = ()
@@ -102,9 +101,7 @@ class Engine(Protocol):
     def form_exists(self, tag: str) -> bool: ...
     def create(self, container: Container) -> None: ...
     def inject(self, container_id: str, src: Path, dest: str) -> None: ...
-    def write_file(
-        self, container_id: str, dest: str, data: bytes, *, mode: int = 0o644
-    ) -> None: ...
+    def write_file(self, container_id: str, dest: str, data: bytes, *, mode: int) -> None: ...
     def start(self, container_id: str) -> None: ...
     def stop(self, container_id: str, *, rm: bool = False) -> None: ...
     def exec(
@@ -148,6 +145,21 @@ def forbid_mount(m: Mount) -> None:
             raise EngineError(
                 f"refusing to mount {m.source}: it would expose {protected} in the container"
             )
+
+
+def run_guest(
+    engine: Engine,
+    container_id: str,
+    argv: list[str],
+    failure: str,
+    *,
+    user: str | None = None,
+    input: bytes | None = None,
+) -> None:
+    """Run `argv` in the guest; raise EngineError(`failure`) if it exits non-zero."""
+    code = engine.exec(container_id, argv, user=user, input=input)
+    if code != 0:
+        raise EngineError(f"{failure} (exit {code})")
 
 
 def _mount_arg(m: Mount) -> str:
@@ -212,10 +224,7 @@ class ColimaEngine:
             raise EngineError(
                 f"missing host tools: {', '.join(missing)}. Install with: brew install colima docker"
             )
-        status = subprocess.run(
-            ["colima", "status", "--profile", PROFILE], capture_output=True, check=False
-        )
-        if status.returncode != 0:
+        if self._run(["colima", "status", "--profile", PROFILE], check=False).returncode != 0:
             raise EngineError(
                 f"the colima '{PROFILE}' VM is missing or stopped. Start it with:\n"
                 f"  colima start --profile {PROFILE} --mount {paths.home()}:w"
@@ -243,7 +252,7 @@ class ColimaEngine:
             "--name", container_name(container.id),
             "--label", f"{LABEL_REPO}={container.repo}",
             "--label", f"{LABEL_BRANCH}={container.branch}",
-            "--label", f"{LABEL_FORM}={container.form}",
+            "--label", f"{LABEL_FORM}={container.image}",
         )  # fmt: skip
         if container.env_file:
             argv += ["--env-file", str(container.env_file)]
@@ -259,9 +268,7 @@ class ColimaEngine:
         source = f"{src}/." if src.is_dir() else str(src)
         self._run(self._docker("cp", source, f"{container_name(container_id)}:{dest}"))
 
-    def write_file(
-        self, container_id: str, dest: str, data: bytes, *, mode: int = 0o644
-    ) -> None:
+    def write_file(self, container_id: str, dest: str, data: bytes, *, mode: int) -> None:
         script = 'umask 077 && cat > "$1" && chmod "$2" "$1"'
         argv = self._docker(
             "exec", "-i", container_name(container_id),

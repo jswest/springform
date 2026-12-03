@@ -28,10 +28,10 @@ from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from springform import paths
+from springform import SpringformError, paths
 
 
-class GitHubError(Exception):
+class GitHubError(SpringformError):
     """A deploy-key or relay operation failed; the message says why."""
 
 
@@ -68,6 +68,14 @@ def key_cleanup_commands(container_id: str, repo: str) -> str:
         f"  gh repo deploy-key delete <key-id> -R {repo}\n"
         f"  rm -r {paths.keys_dir(container_id)}"
     )
+
+
+def gh_authenticated() -> bool:
+    """Is the host's `gh` installed and logged in?"""
+    try:
+        return _host_gh("auth", "status").returncode == 0
+    except FileNotFoundError:
+        return False
 
 
 def add_deploy_key(container_id: str, repo: str) -> Path:
@@ -473,10 +481,8 @@ def run_gh(
     return done.returncode, done.stdout, done.stderr
 
 
-def make_server(
-    repo: str, secret: str, gh: str, log: Path | None = None, port: int = 0
-) -> ThreadingHTTPServer:
-    """A relay bound to 127.0.0.1 (port 0 = any free port); call serve_forever()."""
+def make_server(repo: str, secret: str, gh: str, log: Path | None = None) -> ThreadingHTTPServer:
+    """A relay bound to a free port on 127.0.0.1; call serve_forever()."""
     slots = threading.BoundedSemaphore(MAX_CONCURRENT_GH)
 
     def record(line: str) -> None:
@@ -554,11 +560,14 @@ def make_server(
             record(f"ran (exit {code}): gh {json.dumps(canonical)}")
             self._result(code, out, err)
 
-    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
 # --------------------------------------------------------------------------
 # Relay process lifecycle
+
+
+RELAY_PREFIX = "SPRINGFORM_RELAY_"
 
 
 @dataclass(frozen=True)
@@ -570,19 +579,15 @@ class Relay:
     def guest_env(self) -> dict[str, str]:
         """The variables `up` passes into the container for the stand-in `gh`."""
         return {
-            "SPRINGFORM_RELAY_URL": f"http://host.docker.internal:{self.port}",
-            "SPRINGFORM_RELAY_SECRET": self.secret,
+            f"{RELAY_PREFIX}URL": f"http://host.docker.internal:{self.port}",
+            f"{RELAY_PREFIX}SECRET": self.secret,
         }
 
 
-@dataclass(frozen=True)
-class RelayStatus:
-    pid: int
-    port: int
-    running: bool
+RELAY_STARTUP_SECONDS = 10
 
 
-def start_relay(container_id: str, repo: str, startup_timeout: float = 10.0) -> Relay:
+def start_relay(container_id: str, repo: str) -> Relay:
     """Start a detached relay for one container and record its pid and port.
 
     The secret and repo travel to the child over a stdin pipe, so they never
@@ -608,7 +613,7 @@ def start_relay(container_id: str, repo: str, startup_timeout: float = 10.0) -> 
     proc.stdin.close()
     with selectors.DefaultSelector() as sel:
         sel.register(proc.stdout, selectors.EVENT_READ)
-        line = proc.stdout.readline() if sel.select(startup_timeout) else b""
+        line = proc.stdout.readline() if sel.select(RELAY_STARTUP_SECONDS) else b""
     proc.stdout.close()
     try:
         port = int(json.loads(line)["port"])
@@ -616,7 +621,7 @@ def start_relay(container_id: str, repo: str, startup_timeout: float = 10.0) -> 
         proc.kill()
         proc.wait()
         raise GitHubError(f"relay for {container_id} failed to start") from None
-    record.write_text(json.dumps({"pid": proc.pid, "port": port, "repo": repo}))
+    record.write_text(json.dumps({"pid": proc.pid, "port": port}))
     return Relay(proc.pid, port, secret)
 
 
@@ -652,12 +657,12 @@ def _read_record(container_id: str) -> dict | None:
         return None
 
 
-def relay_status(container_id: str) -> RelayStatus | None:
-    """The recorded relay, or None if the container has none."""
+def relay_status(container_id: str) -> bool | None:
+    """Is the container's recorded relay running? None if it has none."""
     rec = _read_record(container_id)
     if rec is None:
         return None
-    return RelayStatus(rec["pid"], rec["port"], _is_our_relay(rec["pid"], container_id))
+    return _is_our_relay(rec["pid"], container_id)
 
 
 def stop_relay(container_id: str) -> None:

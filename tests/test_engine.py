@@ -35,7 +35,6 @@ def make_container(**kw):
         "image": "springform/form:abc",
         "repo": "jswest/bartleby",
         "branch": "main",
-        "form": "abc",
     }
     return Container(**{**defaults, **kw})
 
@@ -54,7 +53,7 @@ def test_create_argv(monkeypatch, tmp_path):
     assert argv[5] == "springform-jswest-bartleby"
     assert "springform.repo=jswest/bartleby" in argv
     assert "springform.branch=main" in argv
-    assert "springform.form=abc" in argv
+    assert "springform.form=springform/form:abc" in argv
     assert argv[argv.index("--env-file") + 1] == str(tmp_path / ".env")
     assert f"{tmp_path / 'd'}:/data" in argv
     assert f"{tmp_path / 'r'}:/ref:ro" in argv

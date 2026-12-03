@@ -12,44 +12,28 @@ import os
 import re
 import shutil
 import socket
-import subprocess
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from springform import form, github, paths, repo, upstream
+from springform import SpringformError, form, github, paths, repo, upstream
 from springform.engine import (
     PROFILE,
     Container,
     Engine,
-    EngineError,
     Forward,
     Mount,
     forbid_mount,
+    run_guest,
 )
 
 WORKSPACE = "/workspace"
-SUBAGENTS = "@tintinweb/pi-subagents"
-RELAY_PREFIX = "SPRINGFORM_RELAY_"
 # Who the guest commits as when the host has no git identity to borrow.
 DEFAULT_GIT_IDENTITY = ("springform", "springform@localhost")
 
 
-class UpError(Exception):
+class UpError(SpringformError):
     """`up` refused or failed; the message says why and what to do."""
-
-
-def find_base_toml() -> Path:
-    """./base.toml if present, else the one at the springform source-tree root."""
-    here = Path.cwd() / "base.toml"
-    if here.is_file():
-        return here
-    root = Path(__file__).resolve().parents[2]
-    if (root / "pyproject.toml").is_file() and (root / "base.toml").is_file():
-        return root / "base.toml"
-    raise form.FormError(
-        "no base.toml in the current directory or the springform source tree"
-    )
 
 
 # --------------------------------------------------------------------------
@@ -92,7 +76,7 @@ def parse_env_file(path: Path) -> dict[str, str]:
         if m is None:
             raise UpError(f"{where}: expected KEY=VALUE")
         key = m[1]
-        if key.startswith(RELAY_PREFIX):
+        if key.startswith(github.RELAY_PREFIX):
             raise UpError(f"{where}: {key} is reserved for springform's GitHub relay")
         env[key] = _env_value(m[2], where)
     return env
@@ -128,15 +112,6 @@ def port_free(port: int) -> bool:
     return True
 
 
-def gh_authenticated() -> bool:
-    if shutil.which("gh") is None:
-        return False
-    status = subprocess.run(
-        ["gh", "auth", "status"], capture_output=True, stdin=subprocess.DEVNULL, check=False
-    )
-    return status.returncode == 0
-
-
 def _unshared_message(unshared: list[Path]) -> str:
     home = paths.home()
     extra = [p for p in unshared if p != home and home not in p.parents]
@@ -148,14 +123,6 @@ def _unshared_message(unshared: list[Path]) -> str:
         f"you already use):\n  colima stop --profile {PROFILE}\n"
         f"  colima start --profile {PROFILE} {mounts}"
     )
-
-
-def _head_branch(clone: Path) -> str:
-    r = subprocess.run(
-        ["git", "-C", str(clone), "symbolic-ref", "--short", "-q", "HEAD"],
-        capture_output=True, text=True, check=False,
-    )  # fmt: skip
-    return r.stdout.strip()
 
 
 # --------------------------------------------------------------------------
@@ -181,11 +148,6 @@ class _Rollback:
         if left:
             lines.append(f"LEFT BEHIND, clean up by hand: {'; '.join(left)}")
         return "\n".join(lines)
-
-
-def _guest(engine: Engine, cid: str, argv: list[str], failure: str, *, user=None) -> None:
-    if engine.exec(cid, argv, user=user) != 0:
-        raise EngineError(failure)
 
 
 # --------------------------------------------------------------------------
@@ -251,10 +213,11 @@ def up(
     if github_access:
         if slug is None:
             raise UpError(f"--github needs a GitHub repo; {repo_arg!r} is not one")
-        if not gh_authenticated():
+        if not github.gh_authenticated():
             raise UpError("--github needs the host's GitHub CLI logged in: run `gh auth login`")
 
     git_name, git_email = repo.host_git_identity() or DEFAULT_GIT_IDENTITY
+    url, model_ids = upstream.resolve(base_toml, upstream_url, models)
 
     state = form.check(engine, base_toml)
     if state.stale:
@@ -302,8 +265,7 @@ def up(
                 id=cid,
                 image=state.tag,
                 repo=slug or ref.url,
-                branch=branch or _head_branch(clone) or commit or "",
-                form=state.tag,
+                branch=branch or repo.head_branch(clone) or commit or "",
                 env_file=env_path,
                 mounts=tuple(mounts),
                 forwards=tuple(ports),
@@ -318,36 +280,32 @@ def up(
             engine.inject(cid, clone, WORKSPACE)
         engine.start(cid)
         if mount_repo:
-            _guest(engine, cid, ["test", "-w", WORKSPACE],
-                   f"the mounted clone is not writable by {form.USER} in the guest")  # fmt: skip
-            _guest(engine, cid, ["git", "config", "--global", "--add", "safe.directory", WORKSPACE],
-                   "could not mark /workspace as a safe git directory")  # fmt: skip
+            run_guest(engine, cid, ["test", "-w", WORKSPACE],
+                      f"the mounted clone is not writable by {form.USER} in the guest")  # fmt: skip
+            run_guest(engine, cid, ["git", "config", "--global", "--add", "safe.directory", WORKSPACE],
+                      "could not mark /workspace as a safe git directory")  # fmt: skip
         else:
-            _guest(engine, cid, ["chown", "-R", f"{form.USER}:{form.USER}", WORKSPACE],
-                   f"could not hand {WORKSPACE} to {form.USER}", user="root")  # fmt: skip
+            run_guest(engine, cid, ["chown", "-R", f"{form.USER}:{form.USER}", WORKSPACE],
+                      f"could not hand {WORKSPACE} to {form.USER}", user="root")  # fmt: skip
         for setting, value in (("user.name", git_name), ("user.email", git_email)):
-            _guest(engine, cid, ["git", "config", "--global", setting, value],
-                   f"could not set the guest's git {setting}")  # fmt: skip
+            run_guest(engine, cid, ["git", "config", "--global", setting, value],
+                      f"could not set the guest's git {setting}")  # fmt: skip
 
         if github_access:
-            _guest(engine, cid, ["chmod", "700", f"{form.HOME}/.ssh"], "could not chmod ~/.ssh")
+            run_guest(engine, cid, ["chmod", "700", f"{form.HOME}/.ssh"], "could not chmod ~/.ssh")
             engine.write_file(cid, f"{form.HOME}/.ssh/id_ed25519", key.read_bytes(), mode=0o600)
-            _guest(engine, cid, ["git", "-C", WORKSPACE, "remote", "set-url", "origin", ref.ssh_url],
-                   "could not point origin at the ssh URL")  # fmt: skip
+            run_guest(engine, cid, ["git", "-C", WORKSPACE, "remote", "set-url", "origin", ref.ssh_url],
+                      "could not point origin at the ssh URL")  # fmt: skip
 
         print("pointing pi at the upstream ...")
-        upstream.apply_upstream(
-            engine, cid, url=upstream_url, models=list(models) or None, base_toml=base_toml
-        )
-        _guest(engine, cid, ["grep", "-q", SUBAGENTS, f"{form.HOME}/.pi/agent/settings.json"],
-               f"{SUBAGENTS} is missing from the form; rebuild it with `springform prebake`")  # fmt: skip
+        upstream.apply_upstream(engine, cid, url, model_ids)
+        run_guest(engine, cid, ["grep", "-q", form.SUBAGENTS, f"{form.HOME}/.pi/agent/settings.json"],
+                  f"{form.SUBAGENTS} is missing from the form; rebuild it with `springform prebake`")  # fmt: skip
     except BaseException as e:
         reason = str(e) or type(e).__name__
         raise UpError(f"up failed: {reason}\n{rollback.run()}") from e
 
     # 6. Report.
-    url = upstream.resolve_url(upstream_url, base_toml)
-    model_ids = upstream.resolve_models(list(models), base_toml)
     mode = (
         f"--mount-repo: {clone} is bind-mounted at {WORKSPACE}; edits write through to the host"
         if mount_repo

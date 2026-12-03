@@ -42,12 +42,6 @@ sys.exit(3 if any("fail" in a for a in sys.argv) else 0)
 """
 
 
-@pytest.fixture(autouse=True)
-def home(monkeypatch, tmp_path):
-    monkeypatch.setenv("SPRINGFORM_HOME", str(tmp_path / "home"))
-    return tmp_path / "home"
-
-
 @pytest.fixture
 def fake_gh(monkeypatch, tmp_path):
     bin_dir = tmp_path / "bin"
@@ -231,10 +225,9 @@ def test_start_status_stop(fake_gh):
     try:
         assert str(relay.port) in relay.guest_env()["SPRINGFORM_RELAY_URL"]
         assert relay.guest_env()["SPRINGFORM_RELAY_SECRET"] == relay.secret
-        status = github.relay_status("c1")
-        assert status == github.RelayStatus(relay.pid, relay.port, True)
+        assert github.relay_status("c1") is True
         record = paths.relay_file("c1").read_text()
-        assert relay.secret not in record
+        assert json.loads(record) == {"pid": relay.pid, "port": relay.port}
         ps = subprocess.run(
             ["ps", "-o", "command=", "-p", str(relay.pid)],
             check=False,
@@ -257,8 +250,8 @@ def test_stop_does_not_kill_a_reused_pid():
     try:
         record = paths.relay_file("c2")
         record.parent.mkdir(parents=True)
-        record.write_text(json.dumps({"pid": bystander.pid, "port": 1, "repo": REPO}))
-        assert github.relay_status("c2").running is False
+        record.write_text(json.dumps({"pid": bystander.pid, "port": 1}))
+        assert github.relay_status("c2") is False
         github.stop_relay("c2")
         assert bystander.poll() is None
         assert not record.exists()
@@ -310,6 +303,11 @@ def host_gh(monkeypatch):
         return fake
 
     return install
+
+
+def test_gh_authenticated_without_gh(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert github.gh_authenticated() is False
 
 
 def test_add_deploy_key(host_gh):
