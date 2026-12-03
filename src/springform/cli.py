@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import sys
 
-
 # (name, one-line help) — surface only. Order is roughly the lifecycle you walk
 # through. `up` is built separately below because it carries the flags.
 _COMMANDS: list[tuple[str, str]] = [
