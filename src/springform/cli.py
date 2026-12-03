@@ -9,6 +9,11 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable
+
+from springform import state
+from springform.engine import ColimaEngine, Engine, EngineError
+from springform.github import GitHubError
 
 # (name, one-line help) — surface only. Order is roughly the lifecycle you walk
 # through. `up` is built separately below because it carries the flags.
@@ -55,19 +60,75 @@ def build_parser() -> argparse.ArgumentParser:
                     help="build the form if missing/stale instead of refusing")
     up.add_argument("--name", help="override the container id")
 
-    for name, help in _COMMANDS:
-        if name == "up":
-            continue
-        sub.add_parser(name, help=help)
+    help_by_name = dict(_COMMANDS)
+    for name in ("prebake", "ps"):
+        sub.add_parser(name, help=help_by_name[name])
+    for name in ("down", "rm"):
+        sp = sub.add_parser(name, help=help_by_name[name])
+        sp.add_argument("id", nargs="?", help="container id, e.g. jswest-bartleby")
+        sp.add_argument("--all", action="store_true", help="every container")
+        if name == "down":
+            sp.add_argument("--rm", action="store_true", help="also delete the container")
+    sp = sub.add_parser("exec", help=help_by_name["exec"])
+    sp.add_argument("id")
+    sp.add_argument("command", nargs=argparse.REMAINDER, help="-- cmd [args...]")
+    sp = sub.add_parser("shell", help=help_by_name["shell"])
+    sp.add_argument("id")
+    sp = sub.add_parser("logs", help=help_by_name["logs"])
+    sp.add_argument("id")
+    sp.add_argument("-f", "--follow", action="store_true")
     return p
+
+
+def _target(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if bool(args.id) == args.all:
+        p.error(f"{args.cmd}: give a container id or --all (not both)")
+
+
+def _down(args, engine):
+    return state.down(engine, args.id, all_=args.all, rm=args.rm)
+
+
+def _rm(args, engine):
+    return state.rm(engine, args.id, all_=args.all)
+
+
+def _exec(args, engine):
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    return state.exec_(engine, args.id, command)
+
+
+# verb -> handler(args, engine). Verbs not listed print the skeleton stub;
+# wiring one is adding an entry here.
+_HANDLERS: dict[str, Callable[[argparse.Namespace, Engine], int]] = {
+    "ps": lambda args, engine: state.ps(engine),
+    "down": _down,
+    "rm": _rm,
+    "exec": _exec,
+    "shell": lambda args, engine: state.shell(engine, args.id),
+    "logs": lambda args, engine: state.logs(engine, args.id, follow=args.follow),
+}
+
+
+def make_engine() -> Engine:
+    return ColimaEngine()
 
 
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
-    print(f"[springform: SKELETON] {' '.join(sys.argv)} — "
-          f"see SPEC.md §5/§6/§13. Verb '{args.cmd}' not yet wired.")
-    return 0
+    handler = _HANDLERS.get(args.cmd)
+    if handler is None:
+        print(f"[springform: SKELETON] {' '.join(sys.argv)} — "
+              f"see SPEC.md §5/§6/§13. Verb '{args.cmd}' not yet wired.")
+        return 0
+    if args.cmd in ("down", "rm"):
+        _target(p, args)
+    try:
+        return handler(args, make_engine())
+    except (EngineError, GitHubError, state.StateError) as e:
+        print(f"springform: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
