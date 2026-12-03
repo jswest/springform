@@ -14,10 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from springform import paths
+from springform import SpringformError, paths
 
 
-class RepoError(Exception):
+class RepoError(SpringformError):
     """Any failure resolving or cloning a repo."""
 
 
@@ -125,7 +125,7 @@ def _other_url_ref(url: str) -> RepoRef:
     return RepoRef(url=url, container_id=_safe_id("-".join(segments[-2:])))
 
 
-def _git(*args: str, cwd: Path | None = None) -> None:
+def _git(*args: str, cwd: Path | None = None) -> str:
     try:
         result = subprocess.run(
             ["git", *args],
@@ -139,6 +139,25 @@ def _git(*args: str, cwd: Path | None = None) -> None:
         raise RepoError("git not found on the host") from None
     if result.returncode != 0:
         raise RepoError(f"git {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
+def head_branch(checkout: Path) -> str:
+    """The checked-out branch, or "" on a detached HEAD."""
+    try:
+        return _git("symbolic-ref", "--short", "-q", "HEAD", cwd=checkout)
+    except RepoError:
+        return ""
+
+
+def host_git_identity() -> tuple[str, str] | None:
+    """The host's `user.name` and `user.email`, or None unless both are set."""
+    try:
+        name = _git("config", "--get", "user.name")
+        email = _git("config", "--get", "user.email")
+    except RepoError:
+        return None
+    return (name, email) if name and email else None
 
 
 def clone(

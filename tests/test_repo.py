@@ -7,11 +7,6 @@ import pytest
 from springform import paths, repo
 
 
-@pytest.fixture(autouse=True)
-def springform_home(tmp_path, monkeypatch):
-    monkeypatch.setenv("SPRINGFORM_HOME", str(tmp_path / "home"))
-
-
 def git(cwd: Path, *args: str) -> str:
     env = {
         "GIT_AUTHOR_NAME": "t",
@@ -134,3 +129,27 @@ def test_existing_clone_dir_refused(source):
     repo.clone(ref)
     with pytest.raises(repo.RepoError, match="already exists"):
         repo.clone(ref)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ("[user]\n\tname = Ada L\n\temail = ada@example.com\n", ("Ada L", "ada@example.com")),
+        ("[user]\n\tname = Ada L\n", None),
+        ("", None),
+    ],
+)
+def test_host_git_identity(tmp_path, monkeypatch, config, expected):
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(config)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.chdir(tmp_path)
+    assert repo.host_git_identity() == expected
+
+
+def test_head_branch(source):
+    dest = repo.clone(repo.resolve(str(source)), branch="feature")
+    assert repo.head_branch(dest) == "feature"
+    git(dest, "checkout", "-q", "--detach")
+    assert repo.head_branch(dest) == ""

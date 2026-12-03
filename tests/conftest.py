@@ -3,7 +3,7 @@ import stat
 
 import pytest
 
-from springform import assemble, github, paths, repo
+from springform import github, paths, repo
 from tests.fakes import BASE_TOML, SECRET, FakeEngine, World, fresh_form
 
 
@@ -64,10 +64,11 @@ def world(fake_engine, springform_home, tmp_path, monkeypatch):
         real_create(container)
 
     monkeypatch.setattr(repo, "clone", clone)
+    monkeypatch.setattr(repo, "host_git_identity", lambda: None)
     monkeypatch.setattr(github, "add_deploy_key", add_key)
     monkeypatch.setattr(github, "remove_deploy_key", remove_key)
     monkeypatch.setattr(github, "start_relay", start_relay)
     monkeypatch.setattr(github, "stop_relay", stop_relay)
-    monkeypatch.setattr(assemble, "gh_authenticated", lambda: True)
+    monkeypatch.setattr(github, "gh_authenticated", lambda: True)
     monkeypatch.setattr(fake_engine, "create", create)
     return w

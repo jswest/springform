@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import json
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 
-from springform.engine import Engine, EngineError
+from springform.engine import Engine, run_guest
 
 DEFAULT_URL = "http://host.docker.internal:11434/v1"
 PROVIDER = "upstream"
@@ -32,21 +33,14 @@ fs.writeFileSync(file, JSON.stringify(doc, null, 2) + "\\n");
 """
 
 
-def _upstream_table(base_toml: Path | None) -> dict:
-    if base_toml is None:
-        return {}
+def resolve(
+    base_toml: Path, url: str | None, models: Sequence[str]
+) -> tuple[str, list[str]]:
+    """The upstream URL and model ids: `--upstream` / `--model` when given,
+    else base.toml's `[upstream]`, else the default URL and no models."""
     with base_toml.open("rb") as f:
-        return tomllib.load(f).get("upstream", {})
-
-
-def resolve_url(flag: str | None = None, base_toml: Path | None = None) -> str:
-    return flag or _upstream_table(base_toml).get("url") or DEFAULT_URL
-
-
-def resolve_models(
-    flags: list[str] | None = None, base_toml: Path | None = None
-) -> list[str]:
-    return list(flags or _upstream_table(base_toml).get("models") or [])
+        table = tomllib.load(f).get("upstream", {})
+    return url or table.get("url") or DEFAULT_URL, list(models or table.get("models") or [])
 
 
 def render_provider(url: str, models: list[str]) -> dict:
@@ -58,36 +52,12 @@ def render_provider(url: str, models: list[str]) -> dict:
     }
 
 
-def merge_provider(existing: dict | None, provider: dict) -> dict:
-    """Return `existing` with the `upstream` provider set, others untouched."""
-    doc = dict(existing) if isinstance(existing, dict) else {}
-    providers = doc.get("providers")
-    providers = dict(providers) if isinstance(providers, dict) else {}
-    providers[PROVIDER] = provider
-    doc["providers"] = providers
-    return doc
-
-
-def apply_upstream(
-    engine: Engine,
-    container_id: str,
-    *,
-    url: str | None = None,
-    models: list[str] | None = None,
-    base_toml: Path | None = None,
-) -> None:
-    """Merge the upstream provider into the guest's models.json.
-
-    `url` and `models` are the `--upstream` / `--model` values; `base.toml`
-    fills in whatever they leave unset.
-    """
-    provider = render_provider(
-        resolve_url(url, base_toml), resolve_models(models, base_toml)
-    )
-    code = engine.exec(
+def apply_upstream(engine: Engine, container_id: str, url: str, models: list[str]) -> None:
+    """Merge the upstream provider into the guest's models.json."""
+    run_guest(
+        engine,
         container_id,
         ["node", "-e", MERGE_SCRIPT],
-        input=json.dumps(provider).encode(),
+        f"writing models.json in {container_id} failed",
+        input=json.dumps(render_provider(url, models)).encode(),
     )
-    if code != 0:
-        raise EngineError(f"writing models.json in {container_id} failed ({code})")

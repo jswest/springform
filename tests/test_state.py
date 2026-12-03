@@ -24,14 +24,14 @@ def relays(monkeypatch):
     monkeypatch.setattr(
         github,
         "relay_status",
-        lambda i: github.RelayStatus(1, 9, True) if i in calls.running else None,
+        lambda i: True if i in calls.running else None,
     )
     return calls
 
 
 def add(engine, cid="jswest-bartleby", *, up=False, repo="jswest/bartleby", **kw):
     engine.containers[cid] = Container(
-        id=cid, image=FORM, repo=repo, branch="main", form=FORM, **kw
+        id=cid, image=FORM, repo=repo, branch="main", **kw
     )
     if up:
         engine.running.add(cid)
@@ -81,6 +81,25 @@ def test_down_stops_container_and_relay(fake_engine, relays):
     assert ("stop_relay", "jswest-bartleby") in relays
     assert clone.exists() and paths.keys_dir("jswest-bartleby").exists()
     assert not any(c[0] == "remove_key" for c in relays)
+
+
+def test_down_warns_it_cannot_restart(fake_engine, relays, capsys):
+    add(fake_engine, up=True)
+    state.down(fake_engine, "jswest-bartleby")
+    out = capsys.readouterr().out
+    assert "cannot restart a stopped container yet (see #21)" in out
+    assert "`down --rm` discards unpushed work" in out
+
+
+def test_relay_log_kept_on_down_deleted_on_removal(fake_engine, relays):
+    log = paths.relay_file("jswest-bartleby").with_suffix(".log")
+    log.parent.mkdir(parents=True)
+    log.write_text("audit")
+    add(fake_engine, up=True)
+    state.down(fake_engine, "jswest-bartleby")
+    assert log.exists()
+    state.rm(fake_engine, "jswest-bartleby")
+    assert not log.exists()
 
 
 def test_down_already_stopped_is_fine(fake_engine, relays):
@@ -199,6 +218,9 @@ def test_github_deletion_failure(fake_engine, relays, monkeypatch, capsys, verb)
     cap = capsys.readouterr()
     assert code == 1
     assert "springform-jswest-bartleby" in cap.err and "NOT removed" in cap.err
+    assert "gh repo deploy-key list -R jswest/bartleby" in cap.err
+    assert "gh repo deploy-key delete <key-id> -R jswest/bartleby" in cap.err
+    assert f"rm -r {paths.keys_dir('jswest-bartleby')}" in cap.err
     assert "removed jswest-bartleby" not in cap.out
     # Local cleanup finished; the key files stay for a retry.
     assert "jswest-bartleby" not in fake_engine.containers

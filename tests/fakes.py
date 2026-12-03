@@ -70,9 +70,7 @@ class FakeEngine:
         self.calls.append(("inject", container_id, src, dest))
         self.injected.append((container_id, src, dest))
 
-    def write_file(
-        self, container_id: str, dest: str, data: bytes, *, mode: int = 0o644
-    ) -> None:
+    def write_file(self, container_id: str, dest: str, data: bytes, *, mode: int) -> None:
         self.calls.append(("write_file", container_id, dest, data, mode))
         self.files[(container_id, dest)] = (data, mode)
 
@@ -112,7 +110,7 @@ class FakeEngine:
             id=c.id,
             image=c.image,
             status="running" if c.id in self.running else "created",
-            labels={LABEL_REPO: c.repo, LABEL_BRANCH: c.branch, LABEL_FORM: c.form},
+            labels={LABEL_REPO: c.repo, LABEL_BRANCH: c.branch, LABEL_FORM: c.image},
             mounts=c.mounts,
             forwards=c.forwards,
         )

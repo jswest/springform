@@ -6,7 +6,7 @@ import pytest
 from springform import assemble, form, github, paths, repo
 from springform.assemble import UpError, parse_env_file
 from springform.engine import EngineError, Mount
-from tests.fakes import BASE_TOML, CID, CLEAN, SECRET
+from tests.fakes import CID, CLEAN, SECRET
 from tests.test_state import add
 
 # --------------------------------------------------------------------------
@@ -16,7 +16,8 @@ from tests.test_state import add
 def test_snapshot_happy_path(world, capsys):
     assert world.up() == 0
     assert world.side_effects() == [
-        "clone", "create", "inject", "start", "exec chown", "exec node", "exec grep",
+        "clone", "create", "inject", "start", "exec chown", "exec git", "exec git",
+        "exec node", "exec grep",
     ]  # fmt: skip
     clone = paths.clone_dir(CID)
     assert ("inject", CID, clone, "/workspace") in world.engine.calls
@@ -43,7 +44,8 @@ def test_mount_repo_happy_path(world, capsys):
     clone = paths.clone_dir(CID)
     assert ("is_shared", clone) in world.engine.calls
     assert world.side_effects() == [
-        "clone", "create", "start", "exec test", "exec git", "exec node", "exec grep",
+        "clone", "create", "start", "exec test", "exec git", "exec git", "exec git",
+        "exec node", "exec grep",
     ]  # fmt: skip
     assert world.engine.containers[CID].mounts == (Mount(clone, "/workspace"),)
     assert "workspace: --mount-repo" in capsys.readouterr().out
@@ -163,6 +165,10 @@ def test_refuses_missing_data_dir(world, tmp_path):
     refusal(world, "--data directory not found", data=tmp_path / "nope")
 
 
+def test_refuses_data_dir_exposing_protected_paths(world, springform_home):
+    refusal(world, f"would expose {springform_home / 'keys'}", data=springform_home)
+
+
 def test_refuses_unshared_data_dir(world, tmp_path, springform_home):
     data = tmp_path / "data"
     data.mkdir()
@@ -196,7 +202,7 @@ def test_refuses_github_on_non_github_repo(world):
 
 
 def test_refuses_github_without_gh_login(world, monkeypatch):
-    monkeypatch.setattr(assemble, "gh_authenticated", lambda: False)
+    monkeypatch.setattr(github, "gh_authenticated", lambda: False)
     refusal(world, "gh auth login", github_access=True)
 
 
@@ -299,10 +305,11 @@ def test_github_happy_path(world, capsys):
     assert world.up(github_access=True) == 0
     assert world.side_effects() == [
         "clone", "add_deploy_key", "start_relay", "create", "inject", "start",
-        "exec chown", "exec chmod", "write_file", "exec git", "exec node", "exec grep",
+        "exec chown", "exec git", "exec git", "exec chmod", "write_file", "exec git",
+        "exec node", "exec grep",
     ]  # fmt: skip
     assert world.engine.files[(CID, "/home/node/.ssh/id_ed25519")] == (b"PRIVATE KEY", 0o600)
-    set_url = [c[2] for c in world.engine.calls if c[0] == "exec" and c[2][0] == "git"]
+    set_url = [c[2] for c in world.engine.calls if c[0] == "exec" and "set-url" in c[2]]
     assert set_url == [
         ["git", "-C", "/workspace", "remote", "set-url", "origin", "git@github.com:jswest/bartleby.git"]
     ]
@@ -311,6 +318,35 @@ def test_github_happy_path(world, capsys):
     out = capsys.readouterr().out
     assert "github:    wired" in out
     assert SECRET not in out
+
+
+def git_config(world):
+    return [c[2][3:] for c in world.engine.calls if c[0] == "exec" and c[2][:2] == ["git", "config"]]
+
+
+def test_guest_git_identity_defaults_to_springform(world, capsys):
+    world.up()
+    assert git_config(world) == [
+        ["user.name", "springform"], ["user.email", "springform@localhost"],
+    ]  # fmt: skip
+    assert "git:       commits as springform <springform@localhost>" in capsys.readouterr().out
+
+
+def test_guest_git_identity_borrows_the_hosts(world, monkeypatch, capsys):
+    monkeypatch.setattr(repo, "host_git_identity", lambda: ("Ada L", "ada@example.com"))
+    world.up()
+    assert git_config(world) == [["user.name", "Ada L"], ["user.email", "ada@example.com"]]
+    assert "git:       commits as Ada L <ada@example.com>" in capsys.readouterr().out
+
+
+def test_rollback_removes_the_relay_log(world, monkeypatch):
+    log = paths.relay_file(CID).with_suffix(".log")
+    log.parent.mkdir(parents=True)
+    log.write_text("audit")
+    _fail_method("start")(world, monkeypatch)
+    with pytest.raises(UpError):
+        world.up(github_access=True)
+    assert not log.exists()
 
 
 def test_without_github_origin_is_left_alone(world):
@@ -329,13 +365,13 @@ def _fail_method(name):
     return install
 
 
-def _fail_exec(argv0):
+def _fail_exec(word):
     def install(world, monkeypatch):
         real = world.engine.exec
 
         def exec_(cid, argv, **kw):
             code = real(cid, argv, **kw)
-            return 1 if argv[0] == argv0 else code
+            return 1 if word in argv else code
 
         monkeypatch.setattr(world.engine, "exec", exec_)
 
@@ -366,9 +402,10 @@ FAILURES = {
     "inject": _fail_method("inject"),
     "start": _fail_method("start"),
     "chown": _fail_exec("chown"),
+    "git identity": _fail_exec("user.email"),
     "chmod": _fail_exec("chmod"),
     "write_file": _fail_method("write_file"),
-    "set-url": _fail_exec("git"),
+    "set-url": _fail_exec("set-url"),
     "upstream": _fail_exec("node"),
     "subagents": _fail_exec("grep"),
     "ctrl-c": _interrupt,
@@ -416,17 +453,3 @@ def test_partial_rollback_says_what_was_left_behind(world, monkeypatch):
     left = world.leftovers()
     assert left["containers"] == set() and left["relays"] == set() and not left["clone"]
 
-
-# --------------------------------------------------------------------------
-# base.toml lookup
-
-
-def test_find_base_toml_prefers_cwd(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    write(tmp_path / "base.toml", "")
-    assert assemble.find_base_toml() == tmp_path / "base.toml"
-
-
-def test_find_base_toml_falls_back_to_source_tree(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert assemble.find_base_toml() == BASE_TOML

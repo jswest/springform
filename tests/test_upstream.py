@@ -24,26 +24,23 @@ def base_toml(tmp_path):
     return p
 
 
-def test_url_precedence(tmp_path, base_toml):
-    assert upstream.resolve_url("http://flag/v1", base_toml) == "http://flag/v1"
-    assert upstream.resolve_url(None, base_toml) == "http://base:1/v1"
+def test_flags_win_over_base_toml(base_toml):
+    assert upstream.resolve(base_toml, "http://flag/v1", ["a", "b"]) == ("http://flag/v1", ["a", "b"])
+
+
+def test_base_toml_fills_unset_flags(base_toml):
+    assert upstream.resolve(base_toml, None, []) == ("http://base:1/v1", ["m-base"])
+
+
+def test_defaults_without_upstream_table(tmp_path):
     empty = tmp_path / "empty.toml"
     empty.write_text("")
-    assert upstream.resolve_url(None, empty) == upstream.DEFAULT_URL
-    assert upstream.resolve_url() == upstream.DEFAULT_URL
-
-
-def test_models_precedence(base_toml):
-    assert upstream.resolve_models(["a", "b"], base_toml) == ["a", "b"]
-    assert upstream.resolve_models([], base_toml) == ["m-base"]
-    assert upstream.resolve_models(None, base_toml) == ["m-base"]
-    assert upstream.resolve_models() == []
+    assert upstream.resolve(empty, None, []) == (upstream.DEFAULT_URL, [])
 
 
 def test_repo_base_toml_matches_spec():
     p = Path(__file__).parent.parent / "base.toml"
-    assert upstream.resolve_url(None, p) == upstream.DEFAULT_URL
-    assert upstream.resolve_models(None, p) == ["qwen2.5-coder:7b"]
+    assert upstream.resolve(p, None, []) == (upstream.DEFAULT_URL, ["qwen2.5-coder:7b"])
 
 
 def test_render_shape():
@@ -55,29 +52,8 @@ def test_render_shape():
     }
 
 
-def test_merge_preserves_other_providers():
-    existing = {
-        "theme": "dark",
-        "providers": {"other": {"baseUrl": "http://o"}, "upstream": {"old": 1}},
-    }
-    new = upstream.render_provider("http://x/v1", ["a"])
-    merged = upstream.merge_provider(existing, new)
-    assert merged["theme"] == "dark"
-    assert merged["providers"]["other"] == {"baseUrl": "http://o"}
-    assert merged["providers"]["upstream"] == new
-    assert existing["providers"]["upstream"] == {"old": 1}  # input untouched
-
-
-@pytest.mark.parametrize("existing", [None, {}, [], {"providers": []}])
-def test_merge_tolerates_junk(existing):
-    new = upstream.render_provider("http://x/v1", [])
-    assert upstream.merge_provider(existing, new)["providers"] == {"upstream": new}
-
-
-def test_apply_execs_node_with_provider_on_stdin(fake_engine, base_toml):
-    upstream.apply_upstream(
-        fake_engine, "c1", url="http://flag/v1", base_toml=base_toml
-    )
+def test_apply_execs_node_with_provider_on_stdin(fake_engine):
+    upstream.apply_upstream(fake_engine, "c1", "http://flag/v1", ["m-base"])
     [(cid, argv, stdin)] = fake_engine.exec_inputs
     assert cid == "c1"
     assert argv == ["node", "-e", upstream.MERGE_SCRIPT]
@@ -87,8 +63,8 @@ def test_apply_execs_node_with_provider_on_stdin(fake_engine, base_toml):
 
 def test_apply_failure_raises(fake_engine):
     fake_engine.exec_codes[("node", "-e", upstream.MERGE_SCRIPT)] = 1
-    with pytest.raises(EngineError):
-        upstream.apply_upstream(fake_engine, "c1")
+    with pytest.raises(EngineError, match="models.json"):
+        upstream.apply_upstream(fake_engine, "c1", upstream.DEFAULT_URL, [])
 
 
 def test_apply_makes_no_network_call(fake_engine, monkeypatch):
@@ -99,9 +75,7 @@ def test_apply_makes_no_network_call(fake_engine, monkeypatch):
     monkeypatch.setattr(socket, "create_connection", boom)
     monkeypatch.setattr(socket, "getaddrinfo", boom)
     monkeypatch.setattr(urllib.request, "urlopen", boom)
-    upstream.apply_upstream(
-        fake_engine, "c1", url="http://127.0.0.1:1/v1", models=["m"]
-    )
+    upstream.apply_upstream(fake_engine, "c1", "http://127.0.0.1:1/v1", ["m"])
     assert fake_engine.methods() == ["exec"]
 
 
@@ -120,18 +94,21 @@ class TestNodeScript:
         p = upstream.render_provider("http://x/v1", ["a"])
         assert self.run(tmp_path, p) == {"providers": {"upstream": p}}
 
-    def test_merges_and_matches_python(self, tmp_path):
+    def test_merge_keeps_other_providers_and_keys(self, tmp_path):
         f = tmp_path / ".pi/agent/models.json"
         f.parent.mkdir(parents=True)
         existing = {
             "x": 1,
-            "providers": {"other": {"baseUrl": "http://o"}, "upstream": {}},
+            "providers": {"other": {"baseUrl": "http://o"}, "upstream": {"old": 1}},
         }
         f.write_text(json.dumps(existing))
         p = upstream.render_provider("http://x/v1", ["a", "b"])
-        assert self.run(tmp_path, p) == upstream.merge_provider(existing, p)
+        assert self.run(tmp_path, p) == {
+            "x": 1,
+            "providers": {"other": {"baseUrl": "http://o"}, "upstream": p},
+        }
 
-    @pytest.mark.parametrize("content", ["", "not json", "[]", "null"])
+    @pytest.mark.parametrize("content", ["", "not json", "[]", "null", '{"providers": []}'])
     def test_bad_file_treated_as_empty(self, tmp_path, content):
         f = tmp_path / ".pi/agent/models.json"
         f.parent.mkdir(parents=True)

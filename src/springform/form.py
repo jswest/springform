@@ -15,10 +15,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from springform import paths
+from springform import SpringformError, paths
 from springform.engine import Engine
 
 GH_STANDIN = Path(__file__).parent / "guest" / "gh"
+SUBAGENTS = "@tintinweb/pi-subagents"
 
 # The base image's built-in uid-1000 user, reused rather than renamed.
 USER = "node"
@@ -58,12 +59,23 @@ WORKDIR /workspace
 
 RUN printf '%s\\n' {host_keys} > {home}/.ssh/known_hosts \\
     && echo '{{"providers": {{}}}}' > {home}/.pi/agent/models.json
-RUN pi install npm:@tintinweb/pi-subagents@{pi_subagents}
+RUN pi install npm:{subagents}@{pi_subagents}
 """
 
 
-class FormError(Exception):
+class FormError(SpringformError):
     """base.toml's [form] table is missing or invalid."""
+
+
+def find_base_toml() -> Path:
+    """./base.toml if present, else the one at the springform source-tree root."""
+    here = Path.cwd() / "base.toml"
+    if here.is_file():
+        return here
+    root = Path(__file__).resolve().parents[2]
+    if (root / "pyproject.toml").is_file() and (root / "base.toml").is_file():
+        return root / "base.toml"
+    raise FormError("no base.toml in the current directory or the springform source tree")
 
 
 def load_form(base_toml: Path) -> dict:
@@ -98,6 +110,7 @@ def render_dockerfile(form: dict) -> str:
         uv=form["uv"],
         pi=form["pi"],
         pi_subagents=form["pi_subagents"],
+        subagents=SUBAGENTS,
         tools=" ".join(form["tools"]),
         user=USER,
         home=HOME,
