@@ -1,28 +1,17 @@
 """springform — blow a prebaked colima container form into a per-repo container.
 
-SKELETON. See SPEC.md. The substrate (colima, §4), the prebuilt-pi form (§7),
-and the host-owned upstream (§6) are decided; the verbs below are stubs that
-document the surface until they get built.
+See SPEC.md §8 for the surface. Each verb is a handler over an `Engine`.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Callable
+from pathlib import Path
 
-
-# (name, one-line help) — surface only. Order is roughly the lifecycle you walk
-# through. `up` is built separately below because it carries the flags.
-_COMMANDS: list[tuple[str, str]] = [
-    ("prebake", "build/refresh the form image from base.toml"),
-    ("up", "start a container: clone <repo>, inject --env, mount --data, point pi upstream"),
-    ("down", "stop a container ([<id>| --all]); --rm also deletes it"),
-    ("ps", "list running + stopped containers, their mounts and ports"),
-    ("exec", "run a command in a container (-- cmd...)"),
-    ("shell", "interactive shell into a container"),
-    ("logs", "show a container's logs"),
-    ("rm", "delete a container (keeps the form)"),
-]
+from springform import SpringformError, assemble, form, state
+from springform.engine import ColimaEngine, Engine
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,19 +45,103 @@ def build_parser() -> argparse.ArgumentParser:
                     help="build the form if missing/stale instead of refusing")
     up.add_argument("--name", help="override the container id")
 
-    for name, help in _COMMANDS:
-        if name == "up":
-            continue
-        sub.add_parser(name, help=help)
+    sub.add_parser("prebake", help="build/refresh the form image from base.toml")
+    sub.add_parser("ps", help="list running + stopped containers, their mounts and ports")
+    for name, help_ in (
+        ("down", "stop a container ([<id>| --all]); --rm also deletes it"),
+        ("rm", "delete a container (keeps the form)"),
+    ):
+        sp = sub.add_parser(name, help=help_)
+        sp.add_argument("id", nargs="?", help="container id, e.g. jswest-bartleby")
+        sp.add_argument("--all", action="store_true", help="every container")
+        if name == "down":
+            sp.add_argument("--rm", action="store_true", help="also delete the container")
+    sp = sub.add_parser("exec", help="run a command in a container (-- cmd...)")
+    sp.add_argument("id")
+    sp.add_argument("command", nargs=argparse.REMAINDER, help="-- cmd [args...]")
+    sp = sub.add_parser("shell", help="interactive shell into a container")
+    sp.add_argument("id")
+    sp = sub.add_parser("logs", help="show a container's logs")
+    sp.add_argument("id")
+    sp.add_argument("-f", "--follow", action="store_true")
     return p
+
+
+def _check_args(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if args.cmd in ("down", "rm") and bool(args.id) == args.all:
+        p.error(f"{args.cmd}: give a container id or --all (not both)")
+    if args.cmd == "up":
+        if args.shallow and args.full_history:
+            p.error("up: --shallow and --full-history are exclusive")
+        if args.data_ro and not args.data:
+            p.error("up: --data-ro needs --data")
+
+
+def _prebake(args, engine):
+    engine.preflight()
+    print(form.prebake(engine, form.find_base_toml()))
+    return 0
+
+
+def _up(args, engine):
+    return assemble.up(
+        engine,
+        args.repo,
+        base_toml=form.find_base_toml(),
+        env_file=Path(args.env).expanduser() if args.env else None,
+        data=Path(args.data) if args.data else None,
+        data_ro=args.data_ro,
+        forwards=args.forward,
+        upstream_url=args.upstream,
+        models=args.model,
+        github_access=args.github,
+        branch=args.branch,
+        commit=args.commit,
+        full_history=args.full_history,
+        mount_repo=args.mount_repo,
+        auto_prebake=args.auto_prebake,
+        name=args.name,
+    )
+
+
+def _down(args, engine):
+    return state.down(engine, args.id, all_=args.all, rm=args.rm)
+
+
+def _rm(args, engine):
+    return state.rm(engine, args.id, all_=args.all)
+
+
+def _exec(args, engine):
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    return state.exec_(engine, args.id, command)
+
+
+_HANDLERS: dict[str, Callable[[argparse.Namespace, Engine], int]] = {
+    "prebake": _prebake,
+    "up": _up,
+    "ps": lambda args, engine: state.ps(engine),
+    "down": _down,
+    "rm": _rm,
+    "exec": _exec,
+    "shell": lambda args, engine: state.shell(engine, args.id),
+    "logs": lambda args, engine: state.logs(engine, args.id, follow=args.follow),
+}
+
+
+def make_engine() -> Engine:
+    return ColimaEngine()
 
 
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     args = p.parse_args(argv)
-    print(f"[springform: SKELETON] {' '.join(sys.argv)} — "
-          f"see SPEC.md §5/§6/§13. Verb '{args.cmd}' not yet wired.")
-    return 0
+    _check_args(p, args)
+    try:
+        return _HANDLERS[args.cmd](args, make_engine())
+    except SpringformError as e:
+        print(f"springform: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

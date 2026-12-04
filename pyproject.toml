@@ -7,9 +7,7 @@ requires-python = ">=3.11"
 license = { text = "MIT" }
 # No engine dependency: `colima` and `docker` are host CLIs that springform
 # shells out to and checks for at preflight (SPEC §4).
-dependencies = [
-    "rich>=13.0",
-]
+dependencies = []
 
 [project.scripts]
 springform = "springform.cli:main"

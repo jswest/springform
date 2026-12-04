@@ -7,9 +7,9 @@
 [form]
 # Agent toolchain, baked so a cold start is a container start, not an install.
 node = "24.5.0"            # Node the guest's pi runs on (selects the base image tag)
-pi = "1.0.0"               # @earendil-works/pi-coding-agent, installed `global`
-pi_subagents = "0.19.0"    # @tintinweb/pi-subagents, installed into guest ~/.pi/agent
-uv = "latest"              # TODO: pin before the first prebake
+pi = "1.7.0"               # @earendil-works/pi-coding-agent, installed `global`
+pi_subagents = "0.26.3"    # @tintinweb/pi-subagents, installed into guest ~/.pi/agent
+uv = "0.13.12"            # copied from the pinned ghcr.io/astral-sh/uv image
 tools = ["git", "openssh-client", "curl", "ca-certificates"]
 
 [upstream]

@@ -1,6 +1,9 @@
 # `springform` — design spec
 
-> **Status: spec, not implemented.** A `springform` sketch. The name is a pun: a
+> **Status: v1 implemented.** This doc describes what the code does. `prebake`,
+> `up` (including `--env`, `--data`, `--mount-repo`), `exec`, `ps`, and
+> `down --rm` were run for real in the colima VM. `up --github` (§6.1) has unit
+> tests only and has **not yet been run against a real repo**. The name is a pun: a
 > *form* is a shape you blow up with *spring* — `springform` blows a prebaked
 > **image (the form)** into a per-repo **container** in one shot.
 >
@@ -42,7 +45,7 @@
 >    the real `gh` with the host's login, pinned to the one repo. `git push`
 >    uses a per-container deploy key. Both are revoked at `down --rm` (§6.1).
 >
-> **Still proposed (confirm before building):**
+> **Also in v1, as built:**
 >
 > 7. **Repo provisioning is host-side clone → inject.** `springform` clones on
 >    the host using the **host's `gh`/ssh auth** and copies the tree into the
@@ -140,13 +143,16 @@ The positional repo is GitHub-shorthand, resolved the way a person expects:
 | Input | Resolves to | Notes |
 |---|---|---|
 | `jswest/bartleby` | `git@github.com:jswest/bartleby.git` | default: ssh, via host `gh`/ssh key |
-| `github.com/jswest/bartleby` | https or ssh (host preference) | explicit host |
-| `git@github.com:jswest/bartleby` | as-is | passthrough |
-| a git URL | as-is | any clone-able URL |
-| a local path | `git clone` of it | same path, any location |
+| `github.com/jswest/bartleby` | `git@github.com:jswest/bartleby.git` | explicit host; an `https://` URL stays https |
+| `git@github.com:jswest/bartleby` | `git@github.com:jswest/bartleby.git` | passthrough |
+| a git URL | as-is | any clone-able URL; one embedding a password or token is refused |
+| a local path | `git clone` of it | `/`, `./`, `../`, `~` or `file://` prefix; must exist |
+
+Only the first three are GitHub repos (`--github` needs one, §6.1).
 
 Options: `--branch <ref>` (default: repo default branch), `--commit <sha>`
-(pin), `--shallow` (default on; full history off unless `--full-history`).
+(pin), `--shallow` (default on, depth 1; `--full-history` turns it off, and the
+two are exclusive).
 Private repos clone because the **host** does the clone with its own `gh` auth;
 the guest gets GitHub access only under `up --github` (§6.1).
 
@@ -164,7 +170,7 @@ id; a branch/commit is a *checkout* inside the container, not a new container.
 - **`colima`** — to check the dedicated VM is running and to read what it
   shares (`colima status --profile springform`, `colima ssh`).
 - **`docker`** — for everything else (`build`, `create`, `cp`, `start`, `exec`,
-  `logs`, `stop`, `rm`).
+  `logs`, `stop`, `rm`, `inspect`, `ps`).
 
 Both are host prerequisites (`brew install colima docker`). The behaviors below
 were checked on 2026-12-02 against colima 0.10.3.
@@ -205,20 +211,40 @@ dependency groups:
 
 ```python
 class Engine(Protocol):
-    def preflight(self) -> None: ...                     # colima + docker present, VM up
-    def is_shared(self, host_path: Path) -> bool: ...    # is this path visible in the VM?
+    def preflight(self) -> None: ...
+    def is_shared(self, host_path: Path) -> bool: ...
     def build_form(self, context: Path, tag: str) -> None: ...
     def form_exists(self, tag: str) -> bool: ...
-    def create(self, container: Container) -> None: ...  # env, mounts, ports
-    def inject(self, container_id: str, tree: Path, dest: str) -> None: ...
+    def create(self, container: Container) -> None: ...
+    def inject(self, container_id: str, src: Path, dest: str) -> None: ...
+    def write_file(self, container_id: str, dest: str, data: bytes, *, mode: int) -> None: ...
     def start(self, container_id: str) -> None: ...
     def stop(self, container_id: str, *, rm: bool = False) -> None: ...
-    def exec(self, container_id: str, argv: list[str], *, tty: bool = False) -> int: ...
-    def logs(self, container_id: str) -> Iterator[str]: ...
+    def exec(
+        self,
+        container_id: str,
+        argv: list[str],
+        *,
+        tty: bool = False,
+        input: bytes | None = None,
+        user: str | None = None,
+    ) -> int: ...
+    def logs(self, container_id: str, *, follow: bool = False) -> Iterator[str]: ...
     def inspect(self, container_id: str) -> ContainerState | None: ...
+    def list_containers(self) -> list[ContainerState]: ...
+
+def run_guest(engine, container_id, argv, failure, *, user=None, input=None) -> None: ...
 ```
 
-`ColimaEngine` implements each method as a `docker` subprocess call.
+`run_guest` is a helper beside the protocol: it runs `argv` in the guest and
+raises `EngineError(failure)` on a non-zero exit. `write_file` writes bytes to a
+guest path with a given mode (used for the deploy key). The data types are
+`Container` (what `create` needs: id, image, repo, branch, env file, mounts,
+forwards) and `ContainerState` (what `inspect` returns: status, labels, mounts,
+forwards; its `repo`/`branch`/`form` read the labels).
+
+`ColimaEngine` implements each method as a `docker` subprocess call (and
+`preflight`/`is_shared` as `colima` calls).
 Containers carry a `springform.*` label set (repo, branch, form tag) so `ps`
 can be answered by Docker itself (§10).
 
@@ -234,34 +260,70 @@ springform up jswest/bartleby --env .env --data ~/bartleby-data
 
 Steps, in order, each fail-loud:
 
-1. **Preflight.** `colima` and `docker` present, VM running (§4). `git` present
-   on host. Form image exists and is fresh (else refuse, or build with
-   `--auto-prebake` — §7). Any `--forward` host port is free (refuse, don't
-   steal). `--env` file and `--data` dir exist, and every bind source is
-   shared into the VM (§4).
+1. **Preflight** — refuses before any side effect, in this order: `colima` and
+   `docker` present and the VM running (§4); `git` on the host `PATH`; the repo
+   argument resolves (§3); each `--forward` is `HOST:GUEST` with ports 1-65535,
+   no host port repeated, and free on the host (refuse, don't steal); the
+   `--env` file exists and parses (below); the `--data` directory exists and
+   passes the mount guardrails (§9); every bind source (`--data`, and the clone
+   dir under `--mount-repo`) is shared into the VM (§4); no container with this
+   id already exists; under `--github`, the repo is a GitHub repo and the
+   host's `gh` is logged in (`gh auth status`); the upstream URL and model ids
+   resolve (§6); and the form exists and is fresh (else refuse, or build with
+   `--auto-prebake` — §7).
 2. **Clone on host** into `$SPRINGFORM_HOME/clone/jswest-bartleby` using host
-   `gh`/ssh. Honor `--branch`/`--commit`/`--shallow`.
-3. **Create the container** from the form image with:
-   - `--env-file` for the `--env` variables,
+   `gh`/ssh. Honor `--branch`/`--commit`/`--shallow`. An existing clone dir is
+   refused.
+3. **Under `--github`, register and relay first.** Docker env is fixed at
+   create, so the relay's URL and secret must exist before the container does:
+   `up` registers the deploy key and starts the relay now (§6.1), and passes the
+   relay variables in the container's env.
+4. **Create the container** from the form image with:
+   - `--env-file` for the `--env` variables (plus the relay variables),
    - a bind mount of `--data` at guest `/data` (rw; `--data-ro` for ro),
    - `-p HOST:GUEST` for each `--forward`,
-   - a long-lived idle command as PID 1 so `exec`/`shell` have something to
-     attach to.
-4. **Inject the repo** — copy the staged clone into guest `/workspace`
-   (`docker cp`), or bind-mount it under `--mount-repo` (§5.1). Then start.
-   Under `--github`, register the deploy key, start the relay, and set the
-   guest checkout's `origin` to the ssh URL (§6.1). Without it, `origin` is
-   left as cloned and pushes will simply fail in the guest.
-5. **Point `pi` at the host port** (§6): set the provider `baseUrl` in the
-   guest's `~/.pi/agent/models.json` to the upstream URL, and verify
-   `@tintinweb/pi-subagents` is present (it is, from the form — verify, don't
+   - a long-lived idle command (`sleep infinity`) as PID 1 so `exec`/`shell`
+     have something to attach to.
+5. **Inject the repo and start.** Copy the staged clone into guest `/workspace`
+   (`docker cp`) and start; the snapshot is then re-owned to the guest user
+   (`docker cp` leaves it root-owned). Under `--mount-repo` (§5.1) the clone dir
+   is bind-mounted instead; `up` checks `/workspace` is writable by the guest
+   user and marks it a git `safe.directory`.
+6. **Set the guest's git identity.** `user.name`/`user.email` (global) are the
+   host's values if both are set there, else `springform` /
+   `springform@localhost`. The report shows which.
+7. **Under `--github`, finish wiring:** copy the private key into the guest's
+   `~/.ssh` (mode 600) and set the checkout's `origin` to the ssh URL (§6.1).
+   Without `--github`, `origin` is left as cloned and pushes will simply fail
+   in the guest.
+8. **Point `pi` at the host port** (§6): merge the `upstream` provider into the
+   guest's `~/.pi/agent/models.json`, and verify `@tintinweb/pi-subagents` is
+   present in the guest's `settings.json` (it is, from the form — verify, don't
    reinstall).
-6. **Report ready.** Print the container id, the upstream URL as seen by the
-   guest, every mount and published port, the names (not values) of the env
-   variables passed, whether GitHub access was wired, a line stating that
-   **egress is open**, and the exact `exec`/`shell` commands to drop in.
-   **Stop** — the container is yours; `springform` does not start `pi` on your
-   behalf.
+9. **Report ready.** Print the container id, repo and branch, the workspace mode
+   (snapshot or `--mount-repo`), the upstream URL as seen by the guest, every
+   mount and published port, the names (not values) of the env variables passed,
+   the git identity the guest commits as, whether GitHub access was wired, a
+   line stating that **egress is open**, and the exact `exec`/`shell` commands
+   to drop in. **Stop** — the container is yours; `springform` does not start
+   `pi` on your behalf.
+
+**Rollback.** From the clone onward, each side effect registers its undo. If a
+later step fails, `up` undoes them in reverse — the container, the relay (and
+its log), the deploy key (on GitHub and on disk), the clone — and the error says
+what was rolled back and, if an undo itself failed, what was LEFT BEHIND to
+clean up by hand. Preflight refusals have nothing to undo.
+
+**`--env` file format.** A dotenv-style file: blank lines and `#` comments are
+skipped; `KEY=VALUE` lines, optionally prefixed with `export `; a value may be
+single-quoted (literal) or double-quoted (`\"` and `\\` are unescaped); an
+unquoted value ends at ` #`. Nothing is interpolated. A line that is not
+`KEY=VALUE` is refused — including a bare `KEY` (Docker's "copy from the host
+environment", which would leak host values) — as are unterminated quotes and
+any name starting `SPRINGFORM_RELAY_` (reserved for the relay, §6.1). Errors
+name the file and line, never the value. The parsed values are re-written as a
+mode-600 Docker env file under `$SPRINGFORM_HOME`, deleted as soon as the
+container is created.
 
 `up` on an id that already exists refuses and points at `down --rm`; it does not
 silently replace a container.
@@ -330,41 +392,78 @@ instead of a token in the guest. A
 
 ### 6.1 GitHub access — `up --github`
 
-Opt-in, GitHub repos only. Two pieces, both scoped to the one repo and both
-torn down by `down --rm` / `rm`:
+Opt-in, GitHub repos only; `up` refuses unless the host's `gh` is logged in
+(`gh auth status`). Two pieces, both scoped to the one repo and both torn down
+by `down --rm` / `rm` (and by `up`'s own rollback):
 
 **A deploy key for git.** `up` generates an ed25519 keypair under
 `$SPRINGFORM_HOME/keys/<id>/`, registers the public half on the repo as a
 write-enabled deploy key (`gh repo deploy-key add --allow-write`, run on the
-host), copies the private half into the guest's `~/.ssh`, and points `origin`
-at the ssh URL. GitHub's host keys are baked into the form's `known_hosts`.
-Removing the container deletes the key from GitHub and from disk. Registering a
-deploy key needs admin on the repo; if that fails, `up` refuses and says why.
+host), and — after the container starts — copies the private half into the
+guest's `~/.ssh` and points `origin` at the ssh URL (§5). GitHub's host keys are
+baked into the form's `known_hosts`. Registering a deploy key needs admin on the
+repo; if that fails, `up` refuses and says why. Removing the container deletes
+the key from GitHub and from disk. If GitHub refuses the deletion, the local
+cleanup still finishes, the key directory is **kept**, and the manual `gh repo
+deploy-key list/delete` and `rm` commands are printed; a later `up --github` for
+the same id refuses until that directory is gone.
 
 **A relay for `gh`.** The guest has no real `gh` and no token. Its `gh` is a
 stand-in script that sends its arguments and stdin to
 `http://host.docker.internal:<port>` and prints what comes back. On the host,
 `up` starts one small relay process per container, bound to `127.0.0.1` on a
-free port, which runs the real `gh` with the host's existing login and returns
-exit code, stdout, and stderr. `down` stops it; `ps` shows it.
+free port, which runs the real `gh` and returns exit code, stdout, and stderr.
+Because Docker env is fixed at create, the relay (and key) are set up before the
+container exists (§5 step 3). `down` stops the relay; `ps` shows it.
 
 The relay is the policy point:
 
-- **One repo.** It forces the repo (`GH_REPO`) and rejects `-R`/`--repo`.
-- **An allowlist, not a denylist.** Only named `issue` and `pr` subcommands
-  with named flags pass: `issue` list/view/create/comment/edit/close/reopen,
-  and `pr` list/view/create/comment/edit/diff/checks/ready. Not `pr merge` —
-  a human merges. Not `gh api`, `repo`, `auth`, `secret`, or anything else.
-- **No host files, no browser.** Flags that read a path on the host
-  (`--body-file`, `--template`, …) or open a browser (`--web`) are rejected;
-  bodies travel over stdin.
+- **One repo.** It forces the repo (`GH_REPO`); `-R`/`--repo` is not an
+  allowed flag.
+- **An allowlist, not a denylist.** Every command and every flag is named in
+  `POLICY` (`github.py`); anything else is refused, and an accepted call is
+  re-emitted in a canonical form so `gh` never parses anything the policy did
+  not. Allowed: `issue` list/view/create/comment/edit/close/reopen and `pr`
+  list/view/create/comment/edit/diff/checks/ready, each with its own short flag
+  list. Positionals are validated: an issue is a number; a PR is a number or a
+  branch name, never a URL. Not `pr merge` — a human merges. Not `gh api`,
+  `repo`, `auth`, `secret`, or anything else. Notable refusals within the
+  allowed commands:
+  - `pr create --fill*` — it would fill from a git checkout, and the host's `gh` runs in an empty directory.
+  - `pr checks --watch/--interval/--fail-fast` — they keep the host `gh` running.
+  - `--search` on the list commands, and `--edit-last`/`--delete-last`/
+    `--create-if-none` on `comment` — not named in the policy.
+  - `--template`, `--web`, `--recover`, `--editor` — they read a host path,
+    open a browser, or open an editor.
+  - `--body-file` anything but `-`: bodies travel over stdin, never from a host
+    path. Arguments after `--` are refused.
 - **A per-container secret.** Every request must carry a random secret that
-  `up` generates and passes to that container alone, so another container or
+  `up` generates and passes to that container alone (in the container env, as
+  `SPRINGFORM_RELAY_URL`/`SPRINGFORM_RELAY_SECRET`), so another container or
   local process cannot use the relay. The secret is worth exactly what the
   relay allows, and dies with the container.
+- **Bounded.** At most 4 host `gh` processes run at once; a request that cannot
+  get a slot within 5 seconds is answered "relay busy" rather than queued. Each
+  `gh` is killed after 120 seconds (exit 124). Requests over 1 MiB are refused.
+- **A scrubbed environment.** The relay's `gh` runs with a small allowlisted
+  environment (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`,
+  `XDG_CONFIG_HOME`, `GH_CONFIG_DIR`) from a throwaway working directory;
+  `GH_TOKEN`/`GITHUB_TOKEN` are dropped. It therefore uses the host's **stored**
+  `gh auth login`: a host that authenticates only through a `GH_TOKEN`
+  environment variable will see relayed commands fail. (The deploy-key
+  registration runs in the host's normal environment.)
+- **An audit log.** `$SPRINGFORM_HOME/relay/<id>.log` (mode 600) gets one line
+  per request: a UTC timestamp, then `ran (exit N)` with the canonical `gh`
+  argv, or `refused` with the reason, `busy`, an oversized request, or a bad
+  secret. It never records the secret, stdin, or `gh`'s output; note that the
+  argv includes any inline `--body` text.
 
-The stand-in covers the one thing the host cannot know: for `pr create` without
-`--head`, it adds the guest checkout's current branch.
+The stand-in covers what the host cannot know, since the host's `gh` runs
+outside any checkout: for `pr create` without `--head`, it adds the guest
+checkout's current branch, and for `pr view|checks|diff|comment|edit|ready`
+without a PR number it targets the current branch. (On a detached HEAD, or a branch whose
+name is all digits — which `gh` would read as a PR number — it adds nothing
+and leaves it to `gh`.) It reads stdin only for `--body-file -`.
 
 A hijacked agent can therefore do, at worst, what the allowlist permits on one
 repo, for as long as the container lives — it cannot walk off with a credential
@@ -377,19 +476,20 @@ richer policy (no force-push, protected paths), remains future work (issue #12).
 
 `prebake` builds the form image — the expensive step; everything else is cheap
 and frequent. It renders a Dockerfile from `base.toml`, runs `docker build`, and
-tags the result `springform/form:<hash>` where `<hash>` is derived from the
-rendered Dockerfile.
+tags the result `springform/form:<hash>`, where `<hash>` is the first 12 hex
+digits of a SHA-256 over the rendered Dockerfile **plus the bytes of the
+stand-in `gh`** (§6.1), so editing either makes the form stale.
 
 **What the form bakes in (pinned):**
 
 | Layer | Contents | Source |
 |---|---|---|
-| base | a slim Debian-family Node image, `linux/arm64` | pinned tag in `base.toml` |
-| agent | **`pi` (global npm install)** — `@earendil-works/pi-coding-agent` | pinned semver |
-| subagents | **`@tintinweb/pi-subagents`** installed into guest `~/.pi/agent` (`pi install npm:@tintinweb/pi-subagents`) | pinned tag (e.g. `0.19.0`) |
-| toolchain | **`uv`**, `git`, `openssh-client`, `curl`, `ca-certificates` | pinned / distro |
+| base | `node:<node>-bookworm-slim` (Debian, so the guest has `bash`); built for the VM's architecture (arm64 on Apple silicon) | `[form] node` = `24.5.0` |
+| agent | **`pi` (global npm install)** — `@earendil-works/pi-coding-agent` | `[form] pi` = `1.7.0` |
+| subagents | **`@tintinweb/pi-subagents`** installed into guest `~/.pi/agent` (`pi install npm:@tintinweb/pi-subagents@<version>`) | `[form] pi_subagents` = `0.26.3` |
+| toolchain | **`uv`**, copied (`uv`, `uvx`) from the pinned `ghcr.io/astral-sh/uv:<uv>` image into `/usr/local/bin`; `git`, `openssh-client`, `curl`, `ca-certificates` from apt | `[form] uv` = `0.13.12`; `[form] tools` (apt, unpinned) |
 | GitHub | the stand-in `gh` (§6.1) on `PATH` — no real `gh` — and GitHub's ssh host keys in `known_hosts` | baked |
-| user | a non-root user owning `/workspace` and `~/.pi/agent` | fixed |
+| user | the base image's built-in non-root **`node`** user (uid 1000, home `/home/node`), reused rather than renamed, owning `/workspace` and `~/.pi/agent`; the container runs as it | fixed |
 | default config | a seed `~/.pi/agent/models.json` with an empty provider stub (filled in per `up`) | baked |
 
 No model server and no model weights are baked in (§6). The form is built
@@ -403,9 +503,13 @@ or the tagged image is no longer in the VM's image store (it survives
 `colima stop`/`start`; deleting the profile removes it). **`up` refuses to start from a stale or missing form unless
 `--auto-prebake` is set.**
 
+`node`, `pi`, `pi_subagents`, and `uv` must each be an exact `X.Y.Z`; `latest`
+and ranges are refused.
+
 **`base.toml` lives at the project root** and pins every version, so the form is
 reproducible and reviewable (commit it; like `ship.toml`/`claudit.toml` in the
-drawer).
+drawer). `prebake` and `up` look for it in the current directory first, then at
+the springform source-tree root; if neither has one they refuse.
 
 ---
 
@@ -416,16 +520,16 @@ in `argparse` (matches `signet`; swap to `typer` only if needed):
 
 ```
 springform prebake            [re]build the form image (reads base.toml)
-springform up     <repo> [--env F] [--data D] [--data-ro] [--forward H:G]...
+springform up     <repo> [--env FILE] [--data DIR] [--data-ro] [--forward H:G]...
                   [--upstream URL] [--model ID]... [--github]
-                  [--branch R] [--commit SHA] [--shallow|--full-history]
-                  [--mount-repo] [--auto-prebake] [--name N]
-springform down   [<container>| --all] [--rm]
+                  [--branch BRANCH] [--commit SHA] [--shallow] [--full-history]
+                  [--mount-repo] [--auto-prebake] [--name NAME]
+springform down   [<id> | --all] [--rm]    stop; --rm also deletes
 springform ps                       list running + stopped containers, mounts, ports
-springform exec   <container> -- <cmd...>     run a command in a container (no TTY)
-springform shell  <container>                   interactive shell into a container
-springform logs   <container>
-springform rm     <container> [--all]           delete a container (keeps the form)
+springform exec   <id> -- <cmd...>  run a command in a container (no TTY)
+springform shell  <id>              interactive shell into a container
+springform logs   <id> [-f]         show a container's logs; -f follows
+springform rm     <id> | --all      delete a container (keeps the form)
 ```
 
 **What `up` does *not* do:** start `pi`, run subagents, or open a TTY for you
@@ -444,6 +548,24 @@ matching the drawer's boundary philosophy (open, don't auto-merge).
 - `--auto-prebake` — build the form if missing/stale instead of refusing.
 - `--name N` — override the derived container id.
 
+**Lifecycle verbs.**
+
+- `down <id>` stops the container and its relay, and prints a note: a stopped
+  container **cannot be restarted yet** (issue #21), and `down --rm` discards
+  unpushed work in a snapshot container's `/workspace`. Stopping an
+  already-stopped container is not an error.
+- `down --rm <id>` and `rm <id>` delete the container, its clone, relay record
+  and log, and — under `--github` — its deploy key (§10). `rm` refuses a
+  *running* container and points at `down --rm`; with `--all` it skips running
+  ones and exits non-zero. `down --all` / `rm --all` act on every springform
+  container.
+- `exec` runs without a TTY and returns the command's exit code; it needs a
+  command. `shell` is an interactive `bash` in `/workspace`. `logs -f` follows.
+
+**Refused flag combinations.** `down` and `rm` need exactly one of an id or
+`--all`; `up` refuses `--shallow` with `--full-history`, and `--data-ro`
+without `--data`.
+
 There is no `--net` flag: egress is open (§6).
 
 ---
@@ -457,6 +579,18 @@ Carried directly from Pi `containerization.md` and made `springform`'s defaults:
   credentials/settings/sessions — never done, not even behind a flag.
 - **Env is opt-in.** Only `--env` file variables cross; host secrets are not
   auto-exported. `springform` prints the names of the variables it passes.
+- **Protected paths are never mounted.** A `--data` source (or any bind mount)
+  is refused if it equals, is inside, or **contains** any of: `~/.pi`, `~/.ssh`,
+  `~/.config/gh`, `~/.git-credentials`, `~/.netrc`, `~/.aws`, `~/.gnupg`,
+  `~/.kube`, `~/.docker`, `~/Library/Keychains`, `/var/run/docker.sock`, the
+  VM's own `~/.colima/springform/docker.sock`, `$SPRINGFORM_HOME/keys`, or
+  `$SPRINGFORM_HOME/relay` — so mounting `~`, `~/Library`, or
+  `$SPRINGFORM_HOME` itself is refused too. Paths are compared
+  case-insensitively (`~/.SSH` is `~/.ssh` on a default macOS volume). The
+  clone dir and other children of `$SPRINGFORM_HOME` stay mountable. Any
+  `docker.sock` source or target is refused outright. This list is a backstop
+  for known credential stores, not a sandbox: what you pass to `--data` is
+  still yours to choose.
 - **Mounts are shown.** Every `--data` mount and `--mount-repo` is printed at
   `up` and in `ps`, with rw/ro, so nothing is silent.
 - **No implicit credentials.** The host-side clone uses host `gh`/ssh auth and
@@ -490,15 +624,25 @@ $SPRINGFORM_HOME/
   clone/<id>/          # host-side clone (gh/ssh), injected into the guest
   keys/<id>/           # per-container deploy keypair (--github only)
   relay/<id>.json      # relay pid, port (--github only)
+  relay/<id>.log       # relay audit log, mode 600 (--github only; §6.1)
 ```
+
+(A short-lived `.env-*` file, mode 600, also appears here while `up` creates
+the container; it is deleted immediately after.)
 
 - **`ps`** = `docker ps -a` filtered on the `springform.*` labels; repo, branch,
   form tag, mounts, and ports all come from `docker inspect`. No separate
   handle file to drift out of sync.
 - **`exec`/`shell`/`logs`** are `docker exec` / `docker exec -it` / `docker logs`.
-- **`down`** stops the container and its relay; **`down --rm`** and **`rm`**
-  delete the container, its `clone/<id>/`, and — under `--github` — its deploy
-  key, on GitHub and on disk. Neither touches the form image.
+- **`down`** stops the container and its relay (deleting `relay/<id>.json`). It
+  **keeps** `clone/<id>/`, `keys/<id>/`, and `relay/<id>.log`.
+- **`down --rm`** and **`rm`** delete the container, `clone/<id>/`, the relay
+  record and `relay/<id>.log`, and — under `--github` — its deploy key, on
+  GitHub and on disk. `up`'s rollback deletes the same things. If GitHub
+  refuses the key deletion, everything else is still removed, `keys/<id>/` is
+  **kept**, the command exits non-zero, and the manual `gh repo deploy-key
+  list/delete` and `rm -r` commands are printed. None of these touch the form
+  image.
 - **`up --rm`** (one-shot) is deferred — it needs a command to run, and `up`
   deliberately doesn't run one (§8).
 
@@ -514,20 +658,23 @@ $SPRINGFORM_HOME/
   .env.example       # the --env shape, with comments
   pyproject.toml     # uv project; console entry `springform`
   src/springform/
-    __init__.py
-    cli.py           # argparse entrypoint `main`
-    engine.py        # Engine protocol + ColimaEngine (docker/colima subprocess) (§4)
+    __init__.py      # package + SpringformError base class
+    cli.py           # argparse entrypoint `main`; one handler per verb (§8)
+    engine.py        # Engine protocol + ColimaEngine, mount guardrails (§4, §9)
     form.py          # Dockerfile render + prebake + manifest + staleness (§7)
-    repo.py          # repo-ref resolution + host-side clone (§3)
-    assemble.py      # up: preflight → clone → create → inject → wire → report (§5)
-    upstream.py      # models.json writer (§6)
-    github.py        # deploy-key lifecycle + relay server and policy (§6.1)
-    guest/gh         # the stand-in `gh` baked into the form (§6.1)
-    state.py         # $SPRINGFORM_HOME layout + label-based ps (§10)
+    repo.py          # repo-ref resolution + host-side clone + git identity (§3)
+    assemble.py      # up: preflight → clone → create → inject → wire → report; --env parser; rollback (§5)
+    upstream.py      # resolves URL/models; merges the provider into models.json (§6)
+    github.py        # deploy-key lifecycle + relay server, POLICY, audit log (§6.1)
+    guest/gh         # the stand-in `gh` (Node script) baked into the form (§6.1)
+    paths.py         # $SPRINGFORM_HOME layout (§10)
+    state.py         # ps, down, rm, exec, shell, logs (§10)
   tests/             # run against a fake Engine; no Docker required
+    conftest.py, fakes.py                    # SPRINGFORM_HOME temp dir; fake Engine
+    test_{assemble,cli,engine,form,github,github_policy,paths,repo,state,upstream}.py
 ```
 
-**Deps.** Core = `rich` (output). `dev` group = `pytest`, `ruff`. No engine
+**Deps.** No runtime dependencies (stdlib only). `dev` group = `pytest`, `ruff`. No engine
 extras: `colima` and `docker` are host CLIs, checked at preflight.
 
 ---
@@ -546,6 +693,8 @@ extras: `colima` and `docker` are host CLIs, checked at preflight.
   local-only and rebuilt by `prebake`.
 - Changing a running container's mounts, ports, or upstream — `down --rm` +
   `up` for now.
+- Restarting a stopped container (`springform start`) — issue #21. Today a
+  stopped container can only be removed.
 - Unattended orchestration of many containers (a "fleet" mode) — one container
   per `up` is enough for v1.
 
@@ -553,7 +702,8 @@ extras: `colima` and `docker` are host CLIs, checked at preflight.
 
 ## 13. Open questions for review
 
-None blocking. Closed 2026-12-02:
+None blocking. One path awaits its first real run: `up --github` has unit
+tests only (§6.1). Closed 2026-12-02:
 
 - **Model server** — on the host; `springform` is agnostic (§6).
 - **Engine** — colima, in a dedicated `springform` profile with narrow mounts (§4).
@@ -571,5 +721,5 @@ Not tested: that deleting the colima profile removes the form image (assumed).
 
 ---
 
-*Sketch, not code. Every design question above is decided; what remains is the
-build (issue #1).*
+*v1 is implemented (issue #1). Every design question above is decided; the one
+untested path is `up --github` against a real repo (§13).*

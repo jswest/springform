@@ -1,0 +1,123 @@
+#!/usr/bin/env node
+// springform's stand-in `gh` (SPEC §6.1). There is no GitHub token in this
+// container: this forwards argv and stdin to the host relay, which runs the
+// real `gh` under an allowlist for this one repo.
+"use strict";
+
+const http = require("node:http");
+const { execFileSync } = require("node:child_process");
+
+const url = process.env.SPRINGFORM_RELAY_URL;
+const secret = process.env.SPRINGFORM_RELAY_SECRET;
+
+// Set exitCode rather than calling process.exit, so piped output is flushed.
+function fail(message) {
+  process.stderr.write(`gh: ${message}\n`);
+  process.exitCode = 1;
+}
+
+if (!url || !secret) {
+  fail("this container was started without --github, so there is no GitHub access here");
+  return;
+}
+
+const args = process.argv.slice(2);
+const flags = args.slice(0, args.includes("--") ? args.indexOf("--") : args.length);
+
+// The host's gh runs outside any checkout, so "the PR for the current branch"
+// only works if the branch is named. Detached HEAD: leave it to the relay's gh.
+// So is an all-digit branch name, which gh would read as a PR number.
+function currentBranch() {
+  try {
+    return execFileSync("git", ["symbolic-ref", "--short", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+// Does argv after `pr <sub>` name a PR? Every flag of these subcommands takes a
+// value except the ones below; anything else is the relay's policy to refuse.
+const BOOLEAN_LONG = new Set(["help", "comments", "remove-milestone", "name-only", "patch", "required", "undo"]);
+const BOOLEAN_SHORT = new Set(["h", "c"]);
+function hasPositional(rest) {
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a.startsWith("--")) {
+      if (!a.includes("=") && !BOOLEAN_LONG.has(a.slice(2))) i++;
+    } else if (a.startsWith("-") && a !== "-") {
+      for (let j = 1; j < a.length; j++) {
+        if (BOOLEAN_SHORT.has(a[j])) continue;
+        if (j === a.length - 1) i++;
+        break;
+      }
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+if (args[0] === "pr" && args[1] === "create" && !flags.some((a) => /^--head(=|$)|^-[A-Za-z]*H/.test(a))) {
+  const branch = currentBranch();
+  if (branch) args.push("--head", branch);
+}
+
+if (
+  args[0] === "pr" &&
+  ["view", "checks", "diff", "comment", "edit", "ready"].includes(args[1]) &&
+  !hasPositional(flags.slice(2))
+) {
+  const branch = currentBranch();
+  if (branch && !/^[0-9]+$/.test(branch)) args.push(branch);
+}
+
+// Read stdin only when a body is requested from it and it is not a terminal,
+// so an inherited-but-idle pipe never hangs a plain `gh issue list`.
+const wantsStdin = flags.some(
+  (a, i) =>
+    /^(--body-file|-[A-Za-z]*F)=?-$/.test(a) ||
+    (/^(--body-file|-[A-Za-z]*F)$/.test(a) && flags[i + 1] === "-"),
+);
+
+function readStdin() {
+  if (!wantsStdin || process.stdin.isTTY) return Promise.resolve(Buffer.alloc(0));
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on("data", (c) => chunks.push(c));
+    process.stdin.on("end", () => resolve(Buffer.concat(chunks)));
+    process.stdin.on("error", reject);
+  });
+}
+
+readStdin().then((stdin) => {
+  const body = Buffer.from(JSON.stringify({ argv: args, stdin: stdin.toString("base64") }));
+  const req = http.request(
+    url,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": body.length,
+        "X-Springform-Secret": secret,
+      },
+    },
+    (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        if (res.statusCode === 403) return fail("the springform relay rejected this container's secret");
+        if (res.statusCode !== 200) return fail(`the springform relay answered ${res.statusCode}: ${text}`);
+        const reply = JSON.parse(text);
+        process.stdout.write(Buffer.from(reply.stdout, "base64"));
+        process.stderr.write(Buffer.from(reply.stderr, "base64"));
+        process.exitCode = reply.exit;
+      });
+    },
+  );
+  req.on("error", (e) => fail(`cannot reach the springform relay at ${url} (${e.code || e.message})`));
+  req.end(body);
+});

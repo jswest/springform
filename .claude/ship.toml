@@ -1,0 +1,18 @@
+# .claude/ship.toml — written by `/land` on first run, editable by hand. Commit it.
+base_branch       = "main"
+branch_prefix     = "omnibus"
+worktree_pattern  = "../{repo}-issue-{n}-{slug}"
+
+test_cmd          = "uv run pytest"
+test_source_globs = ["*.py", "pyproject.toml"]
+auto_skip_globs   = ["*.md", "docs/**", "*.html", "*.css", "*.ts"]
+
+architecture_doc  = "SPEC.md"
+decisions_dir     = ""
+decisions_index   = ""
+
+guardrails        = "Tests never touch the real machine: no real colima or docker calls, no real GitHub mutations, and no reads or writes under the real ~/.springform — mock subprocess and point SPRINGFORM_HOME at a temp dir."
+guard_hook        = ""
+
+player_tier       = "cheap"
+max_critic_passes = 3
